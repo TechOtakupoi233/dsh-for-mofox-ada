@@ -12,6 +12,7 @@ from plugins.dsh_adapter.client import DshRpcResult
 from plugins.dsh_adapter.event_messages import RenderedDshEvent
 from plugins.dsh_adapter.interactions import DshInteractionRegistry
 from plugins.dsh_adapter.runtime import DshRuntimeEvent
+from plugins.dsh_adapter.session_ownership import DshSessionOwnership
 from src.core.transport.message_receive.utils import extract_stream_id
 
 
@@ -790,3 +791,132 @@ async def test_outgoing_text_maps_transport_exception_to_failure() -> None:
 
     assert result.success is False
     assert "transport failure: network down" in (result.error or "")
+
+
+async def _make_scoped_adapter(
+    sink: AsyncMock,
+    *,
+    scope: str,
+    initiated_session_ids: tuple[str, ...] = (),
+) -> tuple[DshTransportAdapter, DshInteractionRegistry, DshSessionOwnership]:
+    """构造指定订阅范围的测试 Adapter 及其归属表。"""
+
+    registry = DshInteractionRegistry(load_func=_load_empty, save_func=_save_memory)
+    ownership = DshSessionOwnership(load_func=_load_empty, save_func=_save_memory)
+    for session_id in initiated_session_ids:
+        await ownership.mark(session_id, source="session.prompt")
+    adapter = DshTransportAdapter(
+        core_sink=sink,
+        runtime=_RuntimeStub(),
+        interaction_registry=registry,
+        subscription_scope=scope,  # type: ignore[arg-type]
+        session_ownership=ownership,
+    )
+    return adapter, registry, ownership
+
+
+def test_default_subscription_scope_accepts_every_session() -> None:
+    """未显式配置时订阅范围默认为 all，保持既有行为。"""
+
+    adapter, _registry = _make_adapter(AsyncMock())
+
+    assert adapter.subscription_scope == "all"
+
+
+def test_unknown_subscription_scope_is_rejected() -> None:
+    """非法订阅范围必须在构造期明确失败。"""
+
+    registry = DshInteractionRegistry(load_func=_load_empty, save_func=_save_memory)
+
+    with pytest.raises(ValueError):
+        DshTransportAdapter(
+            core_sink=AsyncMock(),
+            runtime=_RuntimeStub(),
+            interaction_registry=registry,
+            subscription_scope="weird",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.asyncio
+async def test_mofox_initiated_scope_drops_foreign_session_events() -> None:
+    """mofox_initiated 范围下，非 MoFox 发起的 session 事件一律丢弃。"""
+
+    sink = AsyncMock()
+    adapter, _registry, _ownership = await _make_scoped_adapter(
+        sink,
+        scope="mofox_initiated",
+        initiated_session_ids=("mofox-session",),
+    )
+
+    await adapter._handle_runtime_event(
+        _make_progress_event(session_id="user-session", event_type="user/message")
+    )
+    sink.send.assert_not_awaited()
+
+    await adapter._handle_runtime_event(
+        _make_progress_event(session_id="mofox-session", event_type="user/message")
+    )
+    sink.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mofox_initiated_scope_ignores_foreign_interactions() -> None:
+    """非 MoFox 发起的 session 的 question/approval 不登记为 pending。"""
+
+    sink = AsyncMock()
+    adapter, registry, _ownership = await _make_scoped_adapter(
+        sink,
+        scope="mofox_initiated",
+        initiated_session_ids=("mofox-session",),
+    )
+
+    await adapter._handle_runtime_event(
+        _make_event(
+            rpc_id="foreign-question",
+            payload_type="question/requested",
+            session_id="user-session",
+            questions=[],
+        )
+    )
+    assert await registry.list_pending() == []
+
+    await adapter._handle_runtime_event(
+        _make_event(
+            rpc_id="own-question",
+            payload_type="question/requested",
+            session_id="mofox-session",
+            questions=[],
+        )
+    )
+    assert len(await registry.list_pending("mofox-session")) == 1
+
+
+@pytest.mark.asyncio
+async def test_session_removed_clears_pending_and_ownership() -> None:
+    """session 移除事件应同时清理 pending 交互与归属记录。"""
+
+    sink = AsyncMock()
+    adapter, registry, ownership = await _make_scoped_adapter(
+        sink,
+        scope="mofox_initiated",
+        initiated_session_ids=("mofox-session",),
+    )
+    await adapter._handle_runtime_event(
+        _make_event(
+            rpc_id="own-question",
+            payload_type="question/requested",
+            session_id="mofox-session",
+            questions=[],
+        )
+    )
+
+    await adapter._handle_runtime_event(
+        _make_event(
+            rpc_id="removed-1",
+            payload_type="api-session/removed",
+            session_id="mofox-session",
+        )
+    )
+
+    assert await registry.list_pending() == []
+    assert ownership.is_initiated("mofox-session") is False

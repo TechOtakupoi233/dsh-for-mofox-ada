@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any, cast
@@ -9,6 +10,7 @@ from typing import Any, cast
 from src.app.plugin_system.api.adapter_api import stop_adapter
 from src.app.plugin_system.api.log_api import get_logger
 from src.app.plugin_system.base import BasePlugin, register_plugin
+from src.kernel.concurrency import get_task_manager
 
 from .components import (
     DshAdapterCommand,
@@ -27,6 +29,8 @@ from .operations import DshOperationDispatcher
 from .router import DshAdapterRouter
 from .runtime import DshBridgeRuntime, DshRuntimeOptions
 from .service import DshAdapterService
+from .session_ownership import DshSessionOwnership, extract_initiated_session_ids
+from .stream_housekeeping import DshStreamHousekeeper
 
 logger = get_logger("dsh_adapter", display="DSH Adapter")
 
@@ -54,7 +58,7 @@ class DshAdapterPlugin(BasePlugin):
 
     plugin_name = "dsh_adapter"
     plugin_description = "DeepSeek Harness 全能力适配器"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1-1213"
     configs = [DshBridgeConfig]
 
     def __init__(self, config: DshBridgeConfig | None = None) -> None:
@@ -95,6 +99,39 @@ class DshAdapterPlugin(BasePlugin):
             self.interaction_registry,
             approval_policy=resolved_config.interaction.approval_policy,
         )
+        self.session_ownership = DshSessionOwnership()
+        self.runtime.protocol.set_call_observer(self._observe_protocol_call)
+        lifecycle = resolved_config.stream_lifecycle
+        self.stream_housekeeper = DshStreamHousekeeper(
+            idle_seconds=lifecycle.idle_hours * 3600.0,
+            delete_messages=lifecycle.delete_messages,
+            ownership=self.session_ownership,
+            protected_session_ids=self._pending_session_ids,
+        )
+        self._housekeeping_task_info: Any | None = None
+
+    async def _observe_protocol_call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        result: Any,
+    ) -> None:
+        """把 MoFox 侧成功的会话动作登记为「MoFox 主动发起」的 session。"""
+
+        session_ids = extract_initiated_session_ids(
+            method,
+            payload,
+            ok=bool(getattr(result, "ok", False)),
+            value=getattr(result, "value", None),
+        )
+        for session_id in session_ids:
+            await self.session_ownership.mark(session_id, source=method)
+
+    async def _pending_session_ids(self) -> list[str]:
+        """返回存在 pending 交互的 session ID，供消息流清理跳过。"""
+
+        pending = await self.interaction_registry.list_pending()
+        return [item.session_id for item in pending]
 
     @staticmethod
     def _resolve_path(raw_path: str) -> Path:
@@ -138,6 +175,8 @@ class DshAdapterPlugin(BasePlugin):
             logger.info("DSH Adapter 已在配置中关闭")
             return
         await self.interaction_registry.load()
+        await self._load_session_ownership()
+        self._start_housekeeping()
         try:
             if config.bridge.auto_start_web:
                 result = await self.runtime.ensure_web(
@@ -160,12 +199,57 @@ class DshAdapterPlugin(BasePlugin):
         """关闭事件流、HTTP 客户端和桥启动的 DSH 子进程。"""
 
         config = cast(DshBridgeConfig, self.config)
+        await self._stop_housekeeping()
         if config.interaction.enabled and config.bridge.start_event_streams:
             signature = f"{self.plugin_name}:adapter:{DshTransportAdapter.name}"
             if not await stop_adapter(signature):
                 logger.warning(f"DSH Adapter 停止失败或未启动: {signature}")
         await self.runtime.close()
         logger.info("DSH Adapter 运行时已关闭")
+
+    async def _load_session_ownership(self) -> None:
+        """加载 session 归属记录；数据损坏时降级为空表并告警。"""
+
+        try:
+            await self.session_ownership.load()
+        except Exception as exc:
+            logger.warning(
+                f"DSH session 归属记录加载失败，已按空表启动: {exc}"
+            )
+
+    def _start_housekeeping(self) -> None:
+        """按配置启动消息流巡检后台任务。"""
+
+        config = cast(DshBridgeConfig, self.config)
+        lifecycle = config.stream_lifecycle
+        if not lifecycle.enabled:
+            logger.info("DSH 消息流自动清理已在配置中关闭")
+            return
+        if self._housekeeping_task_info is not None:
+            return
+        self._housekeeping_task_info = get_task_manager().create_task(
+            self.stream_housekeeper.run(lifecycle.sweep_interval_minutes * 60.0),
+            name="dsh-stream-housekeeping",
+            daemon=True,
+        )
+        logger.info(
+            "DSH 消息流自动清理已启动: "
+            f"idle_hours={lifecycle.idle_hours}, "
+            f"interval_minutes={lifecycle.sweep_interval_minutes}, "
+            f"delete_messages={lifecycle.delete_messages}"
+        )
+
+    async def _stop_housekeeping(self) -> None:
+        """取消并等待消息流巡检后台任务。"""
+
+        task_info = self._housekeeping_task_info
+        self._housekeeping_task_info = None
+        if task_info is None:
+            return
+        task_manager = get_task_manager()
+        task_manager.cancel_task(task_info.task_id)
+        if task_info.task is not None:
+            await asyncio.gather(task_info.task, return_exceptions=True)
 
 
 __all__ = ["DshAdapterPlugin"]

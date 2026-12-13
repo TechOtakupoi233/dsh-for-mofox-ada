@@ -68,7 +68,7 @@ def test_manifest_registers_adapter_and_response_action() -> None:
         for entry in manifest["include"]
     }
 
-    assert manifest["version"] == "1.1.0"
+    assert manifest["version"] == "1.1.1-1213"
     assert len(manifest["include"]) == 12
     assert ("adapter", "dsh_adapter") in includes
     assert ("action", "dsh_respond") in includes
@@ -83,7 +83,7 @@ def test_dsh_bundle_metadata_registers_the_package_patch() -> None:
     patch = (root / "cordis.patch.yml").read_text(encoding="utf-8")
 
     assert package["name"] == "dsh-for-mofox-ada"
-    assert package["version"] == "1.1.0"
+    assert package["version"] == "1.1.1-1213"
     assert package["type"] == "module"
     assert package["main"] == "index.js"
     assert package["dsh"]["bundle"] == {"patch": "./cordis.patch.yml"}
@@ -130,3 +130,32 @@ async def test_plugin_unload_stops_native_adapter_before_runtime_close(
         "stop:dsh_adapter:adapter:dsh_adapter",
         "runtime:close",
     ]
+
+
+def test_subscription_scope_and_stream_lifecycle_defaults() -> None:
+    """订阅范围与流治理配置默认值必须安全，且非法值在配置期失败。"""
+
+    config = DshBridgeConfig()
+
+    assert config.interaction.subscription_scope == "all"
+    assert config.stream_lifecycle.enabled is True
+    assert config.stream_lifecycle.idle_hours == 24.0
+    assert config.stream_lifecycle.sweep_interval_minutes == 60.0
+    assert config.stream_lifecycle.delete_messages is True
+    with pytest.raises(ValidationError):
+        DshBridgeConfig(interaction={"subscription_scope": "everything"})
+    with pytest.raises(ValidationError):
+        DshBridgeConfig(stream_lifecycle={"idle_hours": 0})
+    with pytest.raises(ValidationError):
+        DshBridgeConfig(stream_lifecycle={"sweep_interval_minutes": 0})
+
+
+def test_plugin_wires_ownership_and_housekeeper() -> None:
+    """插件必须暴露归属表与巡检器，并按配置换算空闲阈值。"""
+
+    plugin = DshAdapterPlugin(DshBridgeConfig())
+
+    assert plugin.session_ownership.is_initiated("unknown-session") is False
+    assert plugin.stream_housekeeper.platform == "dsh"
+    assert plugin.stream_housekeeper.idle_seconds == 24 * 3600.0
+    assert plugin.stream_housekeeper.delete_messages is True

@@ -31,6 +31,7 @@ from .interaction_codec import (
 )
 from .interactions import DshInteractionRegistry, DshPendingInteraction
 from .runtime import DshBridgeRuntime, DshRuntimeEvent
+from .session_ownership import DshSessionOwnership
 
 if TYPE_CHECKING:
     from src.core.components.base.plugin import BasePlugin
@@ -39,6 +40,8 @@ _logger = get_logger("dsh_adapter.adapter", display="DSH Transport Adapter")
 _EVENT_STREAMS: tuple[str, str] = ("mux", "host")
 ApprovalPolicy = Literal["ask", "autonomous", "reject"]
 InteractionActor = Literal["bot", "owner", "service"]
+SubscriptionScope = Literal["all", "mofox_initiated"]
+_SUBSCRIPTION_SCOPES: frozenset[str] = frozenset({"all", "mofox_initiated"})
 
 
 def _extract_target_session_id(envelope: MessageEnvelope) -> str:
@@ -247,7 +250,7 @@ class DshTransportAdapter(BaseAdapter):
 
     name = "dsh_adapter"
     adapter_name = name
-    adapter_version = "1.1.0"
+    adapter_version = "1.1.1-1213"
     description = "DeepSeek Harness 原生传输适配器"
     platform = "dsh"
 
@@ -265,6 +268,8 @@ class DshTransportAdapter(BaseAdapter):
         flush_interval_seconds: float = 0.5,
         flush_on_unload: bool = True,
         start_event_streams: bool | None = None,
+        subscription_scope: SubscriptionScope | None = None,
+        session_ownership: DshSessionOwnership | None = None,
         clock: Callable[[], float] = time.monotonic,
         **kwargs: Any,
     ) -> None:
@@ -302,6 +307,18 @@ class DshTransportAdapter(BaseAdapter):
             if start_event_streams is not None
             else getattr(bridge_config, "start_event_streams", True)
         )
+        resolved_scope = (
+            subscription_scope
+            if subscription_scope is not None
+            else getattr(interaction_config, "subscription_scope", "all")
+        )
+        if resolved_scope not in _SUBSCRIPTION_SCOPES:
+            raise ValueError(f"未知 subscription_scope: {resolved_scope!r}")
+        resolved_ownership = (
+            session_ownership
+            if session_ownership is not None
+            else getattr(plugin, "session_ownership", None)
+        )
         if resolved_max_characters <= 0:
             raise ValueError("max_event_characters 必须大于 0")
         self.runtime = resolved_runtime
@@ -317,6 +334,8 @@ class DshTransportAdapter(BaseAdapter):
         self._flush_interval_seconds = flush_interval_seconds
         self._flush_on_unload = flush_on_unload
         self._start_event_streams = resolved_start_streams
+        self._subscription_scope: SubscriptionScope = resolved_scope
+        self._session_ownership = resolved_ownership
         self._clock = clock
         self._aggregator = DshProgressAggregator(
             delivery_mode=resolved_delivery,
@@ -445,6 +464,27 @@ class DshTransportAdapter(BaseAdapter):
 
         return self._listener_id
 
+    @property
+    def subscription_scope(self) -> SubscriptionScope:
+        """返回当前事件订阅范围：``all`` 或 ``mofox_initiated``。"""
+
+        return self._subscription_scope
+
+    def _accepts_session(self, session_id: Any) -> bool:
+        """按订阅范围判断是否放行该 session 的事件。
+
+        ``all`` 放行全部事件；``mofox_initiated`` 只放行已由 MoFox 侧主动
+        发起（``session.create`` / ``session.fork`` / ``session.prompt``）
+        的 session，缺失 ``session_ownership`` 时退化为放行，避免误配置
+        导致 DSH 事件整体静默。
+        """
+
+        if self._subscription_scope == "all" or self._session_ownership is None:
+            return True
+        if not isinstance(session_id, str) or not session_id:
+            return False
+        return self._session_ownership.is_initiated(session_id)
+
     async def from_platform_message(
         self,
         raw: RenderedDshEvent,
@@ -485,9 +525,23 @@ class DshTransportAdapter(BaseAdapter):
             f"stream={event.stream}, sequence={event.sequence}, "
             f"payload_type={payload_type!r}, session_id={session_id!r}"
         )
+        if not self._accepts_session(session_id):
+            _logger.debug(
+                "DSH 事件未订阅（非 MoFox 主动发起的 session），已丢弃: "
+                f"stream={event.stream}, sequence={event.sequence}, "
+                f"payload_type={payload_type!r}, session_id={session_id!r}"
+            )
+            return
         if payload_type in {"host/session-removed", "api-session/removed"}:
             if isinstance(session_id, str) and session_id:
                 await self.interaction_registry.mark_session_stale(session_id)
+                if self._session_ownership is not None:
+                    try:
+                        await self._session_ownership.forget(session_id)
+                    except Exception as exc:
+                        _logger.warning(
+                            f"移除 session 归属记录失败: session_id={session_id!r}, {exc}"
+                        )
                 _logger.info(f"DSH session 已移除，已清理 pending 交互: {session_id!r}")
             return
         if payload_type == "question/resolved":

@@ -165,9 +165,43 @@ class DshBridgeConfig(BaseConfig):
             default=True,
             description="是否持久化 pending question 与 approval 请求",
         )
+        subscription_scope: Literal["all", "mofox_initiated"] = Field(
+            default="all",
+            description="事件订阅范围：all 接受全部 DSH session 事件；"
+            "mofox_initiated 仅接受 MoFox 侧主动发起"
+            "（session.create / session.fork / session.prompt）的 session，"
+            "用户在 DSH Web UI 直接新建对话的会话不再映射为 MoFox 流",
+        )
+
+    @config_section("stream_lifecycle")
+    class StreamLifecycleSection(SectionBase):
+        """DSH 消息流的自动清理策略。"""
+
+        enabled: bool = Field(
+            default=True,
+            description="是否自动移除长期无更新的 platform=dsh 私聊流",
+        )
+        idle_hours: float = Field(
+            default=24.0,
+            gt=0,
+            description="判定「无更新」的小时数（按 ChatStreams.last_active_time）",
+        )
+        sweep_interval_minutes: float = Field(
+            default=60.0,
+            gt=0,
+            description="巡检间隔分钟数",
+        )
+        delete_messages: bool = Field(
+            default=True,
+            description="移除流时是否连同该流的历史消息一起删除；"
+            "false 时仅删除流记录、保留 Messages 表中的消息",
+        )
 
     bridge: BridgeSection = Field(default_factory=BridgeSection)
     router: RouterSection = Field(default_factory=RouterSection)
     llm: LlmSection = Field(default_factory=LlmSection)
     interaction: InteractionSection = Field(default_factory=InteractionSection)
     mutual_control: MutualControlSection = Field(default_factory=MutualControlSection)
+    stream_lifecycle: StreamLifecycleSection = Field(
+        default_factory=StreamLifecycleSection
+    )

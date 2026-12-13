@@ -13,6 +13,8 @@ from .adapter import DshInteractionResponder
 from .config import DshBridgeConfig
 from .interactions import DshInteractionRegistry, DshPendingInteraction
 from .operations import DshOperationDispatcher, READ_ONLY_OPERATIONS, SUPPORTED_OPERATIONS
+from .session_ownership import DshSessionOwnership
+from .stream_housekeeping import DshStreamHousekeeper
 
 _USAGE = """/dsh 用法：
   /dsh status
@@ -35,6 +37,8 @@ _USAGE = """/dsh 用法：
     /dsh respond answer <rpc_id> '<answers JSON array>'
     /dsh respond cancel <rpc_id>
     /dsh respond approval <rpc_id> <allow|reject>
+    /dsh ownership
+    /dsh sweep
   /dsh help
 
 完整操作：""" + ", ".join(SUPPORTED_OPERATIONS)
@@ -47,6 +51,8 @@ class _DshAdapterPluginProtocol(Protocol):
     dispatcher: DshOperationDispatcher
     interaction_registry: DshInteractionRegistry
     interaction_responder: DshInteractionResponder
+    session_ownership: DshSessionOwnership
+    stream_housekeeper: DshStreamHousekeeper
 
 
 def _plugin(component: BaseTool | BaseAction | BaseCommand) -> _DshAdapterPluginProtocol:
@@ -773,5 +779,29 @@ class DshAdapterCommand(BaseCommand):
                 rpc_id, outcome, actor="owner"
             )
             return await self._reply_result(result)
+        except Exception as exc:
+            return await self._reply_error(exc)
+
+    @cmd_route("ownership")
+    async def handle_ownership(self) -> tuple[bool, str]:
+        """查看当前订阅范围与已登记的「MoFox 主动发起」session。"""
+
+        plugin = _plugin(self)
+        try:
+            result = {
+                "subscription_scope": plugin.config.interaction.subscription_scope,
+                "sessions": plugin.session_ownership.snapshot(),
+            }
+            return await self._reply_result(result)
+        except Exception as exc:
+            return await self._reply_error(exc)
+
+    @cmd_route("sweep")
+    async def handle_sweep(self) -> tuple[bool, str]:
+        """立即执行一次空闲 DSH 消息流清理。"""
+
+        try:
+            report = await _plugin(self).stream_housekeeper.sweep()
+            return await self._reply_result(report.to_dict())
         except Exception as exc:
             return await self._reply_error(exc)

@@ -43,7 +43,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -53,6 +53,10 @@ _logger = logging.getLogger("dsh_adapter.protocol")
 
 ProtocolMode = Literal["auto", "legacy", "modern"]
 Dialect = Literal["legacy", "modern"]
+
+#: 一元 RPC 调用观测者：``(点分方法名, 扁平业务参数, RPC 结果)``。
+#: 由上层登记「MoFox 侧主动发起」的 session，异常不影响 RPC 本身。
+CallObserver = Callable[[str, dict[str, Any], "DshRpcResult"], Awaitable[None]]
 
 #: modern 代每方法具名参数（探测自 0.1.2-rc.1 dsh-api-remotes 生成代码）。
 #: 点分方法名 -> (namespace, wire_method, 参数名元组)；空元组表示无参方法。
@@ -467,6 +471,17 @@ class DshProtocolClient:
         self._token = auth_token
         self._recheck = max(1.0, auth_recheck_seconds)
         self._state = _ProtocolState()
+        self._call_observer: CallObserver | None = None
+
+    def set_call_observer(self, observer: CallObserver | None) -> None:
+        """登记一元 RPC 调用观测者；传 ``None`` 取消登记。
+
+        观测者在每次 :meth:`call` 返回业务结果后被 await，用于让上层登记
+        「MoFox 侧主动发起」的 session。观测者异常只记录日志，绝不影响
+        RPC 本身的结果。
+        """
+
+        self._call_observer = observer
 
     @property
     def protocol_mode(self) -> ProtocolMode:
@@ -550,7 +565,27 @@ class DshProtocolClient:
                 },
             )
         decoded = _decode_response(response)
-        return _parse_response(decoded)
+        result = _parse_response(decoded)
+        await self._notify_call(normalized, payload, result)
+        return result
+
+    async def _notify_call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        result: DshRpcResult,
+    ) -> None:
+        """把一次 RPC 结果交给观测者；观测者异常只记录日志不影响调用。"""
+
+        observer = self._call_observer
+        if observer is None:
+            return
+        try:
+            await observer(method, payload, result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _logger.warning(f"DSH RPC 调用观测者异常（不影响本次调用）: {exc}")
 
     async def respond(self, rpc_id: str, result: dict[str, Any]) -> dict[str, Any]:
         """统一回答 pending 交互。

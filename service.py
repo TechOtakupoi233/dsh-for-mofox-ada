@@ -9,6 +9,8 @@ from src.app.plugin_system.base import BaseService
 from .adapter import DshInteractionResponder
 from .interactions import DshInteractionRegistry, DshPendingInteraction
 from .operations import DshOperationDispatcher
+from .session_ownership import DshSessionOwnership
+from .stream_housekeeping import DshStreamHousekeeper
 
 
 class _DshAdapterPluginProtocol(Protocol):
@@ -17,6 +19,8 @@ class _DshAdapterPluginProtocol(Protocol):
     dispatcher: DshOperationDispatcher
     interaction_registry: DshInteractionRegistry
     interaction_responder: DshInteractionResponder
+    session_ownership: DshSessionOwnership
+    stream_housekeeper: DshStreamHousekeeper
 
 
 def _interaction_audit_record(interaction: DshPendingInteraction) -> dict[str, Any]:
@@ -55,6 +59,24 @@ class DshAdapterService(BaseService):
         """返回插件共享的结构化 interaction responder。"""
 
         return cast(_DshAdapterPluginProtocol, self.plugin).interaction_responder
+
+    @property
+    def session_ownership(self) -> DshSessionOwnership:
+        """返回插件共享的「MoFox 主动发起」session 归属表。"""
+
+        return cast(_DshAdapterPluginProtocol, self.plugin).session_ownership
+
+    @property
+    def stream_housekeeper(self) -> DshStreamHousekeeper:
+        """返回插件共享的 DSH 消息流巡检器。"""
+
+        return cast(_DshAdapterPluginProtocol, self.plugin).stream_housekeeper
+
+    async def sweep_idle_streams(self) -> dict[str, Any]:
+        """立即执行一次空闲 DSH 消息流清理并返回结构化报告。"""
+
+        report = await self.stream_housekeeper.sweep()
+        return report.to_dict()
 
     async def list_pending(
         self, session_id: str | None = None

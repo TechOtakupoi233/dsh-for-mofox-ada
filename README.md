@@ -6,7 +6,7 @@
 内部能力，而是完整保留 DSH 官方边界：任意一元 RPC、同源 HTTP、CLI 参数、
 profile、长期进程、下行事件和 `DSH_HOME` 数据。
 
-当前发布版本：`1.1.0`。
+当前发布版本：`1.1.1-1213`。
 
 ## 双版本协议支持
 
@@ -120,6 +120,13 @@ progress_delivery = "immediate"          # 逐条返回 Harness 事件；也可�
 progress_window_seconds = 2.0
 max_event_text_characters = 12000
 persist_pending_requests = true
+subscription_scope = "all"               # all 订阅全部 session；mofox_initiated 只订阅 MoFox 主动发起的 session
+
+[stream_lifecycle]
+enabled = true                           # 是否自动移除长期无更新的 DSH 私聊流
+idle_hours = 24.0                        # 判定「无更新」的小时数
+sweep_interval_minutes = 60.0            # 巡检间隔
+delete_messages = true                   # 移除流时是否连同该流历史消息一起删除
 
 [mutual_control]
 enabled = false                          # 关闭时 MoFox 仍可控制 DSH，DSH 不能向 MoFox 发消息
@@ -193,6 +200,50 @@ MoFox 与 DSH 进程的关系由两个配置项控制，全部写在 `[bridge]` 
 `platform=dsh` 的独立 Neo-MoFox 私聊流；关闭 interaction 不影响现有 CLI、RPC、Router
 或 Service 能力。
 
+### 只订阅 MoFox 侧主动发起的消息流
+
+`$events` 是连接级全量订阅：你在 DSH Web UI 里自己新建并对话的会话，也会被映射成
+MoFox 私聊流并灌入事件。把 `[interaction].subscription_scope` 设为
+`"mofox_initiated"` 后，Adapter 只放行 **MoFox 侧主动发起** 的 session：
+
+- MoFox 成功调用过 `session.create` / `session.fork` 的会话；
+- MoFox 成功调用过 `session.prompt` 的会话（含 Adapter 把私聊流文本转成的 prompt）。
+
+其余 session 的事件在 Adapter 入口直接丢弃：既不会渲染成入站消息，也不会登记
+pending question / approval。归属关系写在插件 JSON store（`dsh_adapter` /
+`session_ownership`）里，**重启后仍然有效**；收到 `host/session-removed` 或
+`api-session/removed` 时自动清理对应记录。
+
+用 `/dsh ownership` 查看当前订阅范围与已登记的 session 列表。默认
+`subscription_scope = "all"`，保持既有全量行为。
+
+### 自动移除 24 小时内无更新的消息流
+
+`[stream_lifecycle]` 控制 DSH 私聊流的生命周期治理（默认开启）：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 是否启用自动清理 |
+| `idle_hours` | `24.0` | 无更新判定阈值，按 `ChatStreams.last_active_time` 计算 |
+| `sweep_interval_minutes` | `60.0` | 巡检间隔 |
+| `delete_messages` | `true` | `true` 连同该流消息一起删除；`false` 仅删除流记录 |
+
+巡检逻辑：
+
+1. `stream_api.get_stream_ids_from_db("private")` 列出 DB 中的私聊流；
+2. 先 `clear_stream_cache` 再 `get_stream_info`（`get_stream_info` 带 `alru_cache`，
+   不失效缓存会读到过期的活跃时间而误删活跃流）；
+3. 只处理 `platform == "dsh"` 且距今超过 `idle_hours` 的流；
+4. `stream_api.delete_stream(stream_id, delete_messages=...)` 移除，并同步清掉
+   该 session 的归属记录。
+
+安全边界：`last_active_time` 无法解析时保守跳过；存在 pending question / approval
+的 session 对应流不删除；其他平台的流一律不碰。`/dsh sweep` 可立即手动触发一次
+巡检并返回扫描、删除、保护与错误计数。
+
+> `delete_messages = true` 会真正删除 `Messages` 表里该流的历史消息，**不可恢复**。
+> 只想清理流记录时把它设为 `false`。
+
 ## 聊天命令
 
 ```text
@@ -219,6 +270,8 @@ MoFox 与 DSH 进程的关系由两个配置项控制，全部写在 `[bridge]` 
 /dsh respond cancel QUESTION_RPC_ID
 /dsh respond approval APPROVAL_RPC_ID allow
 /dsh respond approval APPROVAL_RPC_ID reject
+/dsh ownership
+/dsh sweep
 ```
 
 命令权限为 `OWNER`。带空格或 JSON 的参数必须整体加引号，解析规则与 Neo-MoFox
