@@ -588,3 +588,164 @@ async def test_reset_forces_reprobe() -> None:
 
 
 __all__: list[str] = []
+
+
+# ---------------------------------------------------------------------------
+# 方法名归一化与调用观测者
+# ---------------------------------------------------------------------------
+
+
+def test_canonical_method_name_normalizes_every_wire_form() -> None:
+    """点分、legacy 斜杠与 modern 线名都要归一为同一个点分规范名。"""
+
+    from plugins.dsh_adapter.protocol import canonical_method_name
+
+    for raw in ("session.prompt", "session/prompt", "sessions/prompt"):
+        assert canonical_method_name(raw) == "session.prompt"
+    for raw in ("session.create", "session/create", "sessions/create"):
+        assert canonical_method_name(raw) == "session.create"
+    for raw in ("session.fork", "session/fork", "sessions/fork"):
+        assert canonical_method_name(raw) == "session.fork"
+    assert canonical_method_name("subagents/prompt") == "subagent.prompt"
+    # 未知斜杠方法退化为点分，由调用方自行判断是否命中。
+    assert canonical_method_name("unknown/thing") == "unknown.thing"
+
+
+def test_normalize_method_keeps_wire_form_for_encoding() -> None:
+    """_normalize_method 必须保留线协议形态，否则会破坏编码路由。"""
+
+    from plugins.dsh_adapter.protocol import _normalize_method
+
+    assert _normalize_method("session/prompt") == "session/prompt"
+    assert _normalize_method("session.prompt") == "session.prompt"
+
+
+@pytest.mark.asyncio
+async def test_call_observer_receives_canonical_name_for_slash_methods() -> None:
+    """斜杠 / modern 线名调用时，观测者必须拿到点分规范名。"""
+
+    seen: list[str] = []
+
+    async def _observer(method: str, payload: dict[str, Any], result: Any) -> None:
+        seen.append(method)
+
+    with mock_dsh(
+        {
+            "/api/host.describe": (404, {}),
+            "/api/settings/describe": _server_response({"namespaces": []}),
+            "/api/session/prompt": _server_response({"sessionId": "s1"}),
+        }
+    ) as server:
+        protocol = _make_protocol(server.url, mode="auto")
+        protocol.set_call_observer(_observer)
+        result = await protocol.call("session/prompt", {"sessionId": "s1"})
+
+    assert result.ok is True
+    assert seen == ["session.prompt"]
+
+
+@pytest.mark.asyncio
+async def test_pre_call_observer_fires_before_response() -> None:
+    """调用前观测者必须在 HTTP 响应返回前触发，用于预登记 in-flight。"""
+
+    order: list[str] = []
+
+    async def _pre(method: str, payload: dict[str, Any]) -> None:
+        order.append(f"pre:{method}")
+
+    async def _post(method: str, payload: dict[str, Any], result: Any) -> None:
+        order.append(f"post:{method}")
+
+    with mock_dsh(
+        {"/api/session.prompt": _server_response({"sessionId": "s1"})}
+    ) as server:
+        protocol = _make_protocol(server.url, mode="legacy")
+        protocol.set_pre_call_observer(_pre)
+        protocol.set_call_observer(_post)
+        await protocol.call("session.prompt", {"sessionId": "s1"})
+
+    assert order == ["pre:session.prompt", "post:session.prompt"]
+
+
+@pytest.mark.asyncio
+async def test_observer_exception_does_not_break_rpc() -> None:
+    """观测者抛异常时 RPC 结果必须不受影响。"""
+
+    async def _boom(method: str, payload: dict[str, Any], result: Any) -> None:
+        raise RuntimeError("observer exploded")
+
+    async def _boom_pre(method: str, payload: dict[str, Any]) -> None:
+        raise RuntimeError("pre observer exploded")
+
+    with mock_dsh(
+        {"/api/session.list": _server_response({"items": []})}
+    ) as server:
+        protocol = _make_protocol(server.url, mode="legacy")
+        protocol.set_call_observer(_boom)
+        protocol.set_pre_call_observer(_boom_pre)
+        result = await protocol.call("session.list", {})
+
+    assert result.ok is True
+    assert result.value == {"items": []}
+
+
+@pytest.mark.asyncio
+async def test_observer_can_be_cleared() -> None:
+    """传 None 取消登记后观测者不再触发。"""
+
+    calls: list[str] = []
+
+    async def _observer(method: str, payload: dict[str, Any], result: Any) -> None:
+        calls.append(method)
+
+    with mock_dsh({"/api/session.list": _server_response({"items": []})}) as server:
+        protocol = _make_protocol(server.url, mode="legacy")
+        protocol.set_call_observer(_observer)
+        protocol.set_call_observer(None)
+        await protocol.call("session.list", {})
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_call_observer_fires_on_404_and_401_early_return() -> None:
+    """404 / 401 提前返回时也必须触发调用后观测者，否则 in-flight 永久泄漏。"""
+
+    seen: list[tuple[str, bool]] = []
+
+    async def _post(method: str, payload: dict[str, Any], result: Any) -> None:
+        seen.append((method, result.ok))
+
+    with mock_dsh({}) as server:
+        protocol = _make_protocol(server.url, mode="legacy")
+        protocol.set_call_observer(_post)
+        result = await protocol.call("session.prompt", {"sessionId": "s1"})
+    assert result.ok is False
+    assert seen == [("session.prompt", False)]
+
+    seen.clear()
+    with mock_dsh({"/api/session.prompt": (401, {})}) as server:
+        protocol = _make_protocol(server.url, mode="legacy")
+        protocol.set_call_observer(_post)
+        result = await protocol.call("session.prompt", {"sessionId": "s1"})
+    assert result.ok is False
+    assert seen == [("session.prompt", False)]
+
+
+@pytest.mark.asyncio
+async def test_call_observer_fires_on_transport_error() -> None:
+    """传输/解码异常时也必须触发调用后观测者（失败结果）。"""
+
+    seen: list[tuple[str, bool]] = []
+
+    async def _post(method: str, payload: dict[str, Any], result: Any) -> None:
+        seen.append((method, result.ok))
+
+    protocol = _make_protocol("http://127.0.0.1:1", mode="legacy")
+    protocol._client.timeout = 1.0  # noqa: SLF001
+    protocol.set_call_observer(_post)
+
+    with pytest.raises(Exception):
+        await protocol.call("session.prompt", {"sessionId": "s1"})
+
+    assert seen == [("session.prompt", False)]

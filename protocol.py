@@ -42,8 +42,9 @@ import asyncio
 import json
 import logging
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Awaitable, Callable, Literal
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -56,7 +57,13 @@ Dialect = Literal["legacy", "modern"]
 
 #: 一元 RPC 调用观测者：``(点分方法名, 扁平业务参数, RPC 结果)``。
 #: 由上层登记「MoFox 侧主动发起」的 session，异常不影响 RPC 本身。
+#: ``method`` 恒为 :func:`canonical_method_name` 归一后的点分规范名。
 CallObserver = Callable[[str, dict[str, Any], "DshRpcResult"], Awaitable[None]]
+
+#: 调用**前**观测者：``(点分方法名, 扁平业务参数)``。
+#: 用于在 HTTP 响应返回前预登记 in-flight 会话动作，避免 DSH 经 WebSocket
+#: 抢先推送的早期事件因尚未登记而被 ``mofox_initiated`` 范围误丢弃。
+PreCallObserver = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 #: modern 代每方法具名参数（探测自 0.1.2-rc.1 dsh-api-remotes 生成代码）。
 #: 点分方法名 -> (namespace, wire_method, 参数名元组)；空元组表示无参方法。
@@ -157,6 +164,24 @@ _REQUEST_WRAPPER_METHODS: frozenset[str] = frozenset(
 
 #: modern 代 ``request`` 内必须携带客户端生成的 ``requestId`` 的方法。
 _REQUEST_ID_REQUIRED_METHODS: frozenset[str] = frozenset({"session.prompt"})
+
+#: 线协议方法名（``namespace/wire``）-> 点分规范名的反向映射。
+#: 由 :data:`METHOD_ARG_NAMES` 自动推导，并额外补上 legacy 斜杠别名与
+#: modern 复数命名空间别名（``sessions/prompt`` 等），供
+#: :func:`canonical_method_name` 把任意形态归一为点分名。
+_WIRE_METHOD_TO_CANONICAL: dict[str, str] = {}
+for _dotted, (_ns, _wire, _params) in METHOD_ARG_NAMES.items():
+    _WIRE_METHOD_TO_CANONICAL.setdefault(f"{_ns}/{_wire}", _dotted)
+    # legacy 代直接用点分名作 endpoint，斜杠形态是常见手写输入。
+    _prefix, _, _suffix = _dotted.partition(".")
+    if _suffix:
+        _WIRE_METHOD_TO_CANONICAL.setdefault(f"{_prefix}/{_suffix}", _dotted)
+#: modern 代会话命名空间存在单数 / 复数两种线名（``session/`` 与 ``sessions/``）。
+for _dotted in ("session.create", "session.fork", "session.prompt"):
+    _WIRE_METHOD_TO_CANONICAL.setdefault(
+        f"sessions/{_dotted.partition('.')[2]}", _dotted
+    )
+del _dotted, _ns, _wire, _params, _prefix, _suffix
 
 #: modern 代第一个参数是 agent 会话引用（``{"sessionId": ...}``）的方法。
 _AGENT_SESSION_METHODS: frozenset[str] = frozenset(
@@ -431,6 +456,20 @@ def _event_session_id(raw_args: list[Any]) -> str | None:
     return None
 
 
+def _transport_failure_result(exc: BaseException) -> DshRpcResult:
+    """把调用异常包装为 ``ok=False`` 的 RPC 结果，供观测者释放 in-flight。"""
+
+    return DshRpcResult(
+        rpc_id="",
+        ok=False,
+        error={
+            "code": "gateway/transport-error",
+            "message": f"{type(exc).__name__}: {exc}",
+            "details": {},
+        },
+    )
+
+
 @dataclass(slots=True)
 class _ProtocolState:
     """缓存已解析 dialect、modern 认证 cookie、clientId 与各自锁。"""
@@ -472,16 +511,29 @@ class DshProtocolClient:
         self._recheck = max(1.0, auth_recheck_seconds)
         self._state = _ProtocolState()
         self._call_observer: CallObserver | None = None
+        self._pre_call_observer: PreCallObserver | None = None
 
     def set_call_observer(self, observer: CallObserver | None) -> None:
         """登记一元 RPC 调用观测者；传 ``None`` 取消登记。
 
         观测者在每次 :meth:`call` 返回业务结果后被 await，用于让上层登记
-        「MoFox 侧主动发起」的 session。观测者异常只记录日志，绝不影响
-        RPC 本身的结果。
+        「MoFox 侧主动发起」的 session。``method`` 恒为
+        :func:`canonical_method_name` 归一后的点分规范名，观测者无需自行
+        处理斜杠 / modern 线名。观测者异常只记录日志，绝不影响 RPC 本身。
         """
 
         self._call_observer = observer
+
+    def set_pre_call_observer(self, observer: PreCallObserver | None) -> None:
+        """登记调用前观测者；传 ``None`` 取消登记。
+
+        在 HTTP 请求发出**之前** await，用于预登记 in-flight 会话动作。
+        DSH 可能在 RPC 响应返回前就经 WebSocket 推送早期事件，若只在响应后
+        登记，这些事件会在 ``mofox_initiated`` 范围下被误丢弃。观测者异常只
+        记录日志，不影响本次调用。
+        """
+
+        self._pre_call_observer = observer
 
     @property
     def protocol_mode(self) -> ProtocolMode:
@@ -529,16 +581,40 @@ class DshProtocolClient:
 
         HTTP 404/401 转为 ``ok=False`` 的业务错误结果（而非异常），让上层
         可以按代际回退（例如先 ``host.describe`` 后 ``settings.describe``）。
+
+        调用前观测者触发后，**无论**正常返回、HTTP 404/401 提前返回还是
+        抛出传输/解码异常，调用后观测者都保证被触发一次（失败结果 ``ok=False``），
+        以便上层释放 in-flight 预登记，避免 session 永久滞留。
         """
 
-        normalized = _normalize_method(method)
+        _normalize_method(method)  # 仅做格式校验
         if not isinstance(payload, dict):
             raise TypeError("payload 必须是 JSON 对象")
+        # 编码统一用点分规范名：点分输入是恒等的，斜杠 / modern 线名输入此前
+        # 会在两条代际都编出错误 endpoint（legacy 变成 %2F、modern 路径重复）。
+        canonical = canonical_method_name(method)
+        # 响应返回前先让上层预登记 in-flight 会话动作，避免早期事件被丢弃。
+        await self._notify_pre_call(canonical, payload)
+        try:
+            result = await self._call_once(canonical, payload)
+        except BaseException as exc:
+            await self._notify_call(canonical, payload, _transport_failure_result(exc))
+            raise
+        await self._notify_call(canonical, payload, result)
+        return result
+
+    async def _call_once(
+        self,
+        canonical: str,
+        payload: dict[str, Any],
+    ) -> DshRpcResult:
+        """执行一次 RPC 并返回业务结果；404/401 转成 ``ok=False`` 结果。"""
+
         dialect = await self.dialect()
         request = (
-            encode_legacy(normalized, payload)
+            encode_legacy(canonical, payload)
             if dialect == "legacy"
-            else encode_modern(normalized, payload)
+            else encode_modern(canonical, payload)
         )
         response = await self._post_wire(dialect, request)
         if response.status_code == 401 and dialect == "modern":
@@ -565,9 +641,24 @@ class DshProtocolClient:
                 },
             )
         decoded = _decode_response(response)
-        result = _parse_response(decoded)
-        await self._notify_call(normalized, payload, result)
-        return result
+        return _parse_response(decoded)
+
+    async def _notify_pre_call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """把一次即将发出的 RPC 交给调用前观测者；异常只记录不影响调用。"""
+
+        observer = self._pre_call_observer
+        if observer is None:
+            return
+        try:
+            await observer(method, payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _logger.warning(f"DSH RPC 调用前观测者异常（不影响本次调用）: {exc}")
 
     async def _notify_call(
         self,
@@ -575,7 +666,10 @@ class DshProtocolClient:
         payload: dict[str, Any],
         result: DshRpcResult,
     ) -> None:
-        """把一次 RPC 结果交给观测者；观测者异常只记录日志不影响调用。"""
+        """把一次 RPC 结果交给观测者；观测者异常只记录日志不影响调用。
+
+        ``method`` 必须是 :func:`canonical_method_name` 归一后的点分规范名。
+        """
 
         observer = self._call_observer
         if observer is None:
@@ -826,7 +920,14 @@ class DshProtocolClient:
 
 
 def _normalize_method(method: str) -> str:
-    """规范化方法名：允许点分或斜杠输入并统一为点分键。"""
+    """校验方法名：允许点分或斜杠输入，保持调用方给的形态。
+
+    本函数只做格式校验，不做跨形态改写。``call()`` 在编码前会先经
+    :func:`canonical_method_name` 归一为点分规范名，再把规范名交给
+    :func:`encode_legacy` / :func:`encode_modern` 决定 endpoint 与 args 包装。
+    需要点分规范名时（供观测者登记 session 归属）请直接调用
+    :func:`canonical_method_name`。
+    """
 
     name = method.strip()
     if not name:
@@ -837,6 +938,30 @@ def _normalize_method(method: str) -> str:
             raise ValueError(f"method 斜杠格式无效: {method!r}")
         return name
     return name
+
+
+def canonical_method_name(method: str) -> str:
+    """把任意形态的方法名归一为**点分规范名**，供观测者使用。
+
+    :func:`_normalize_method` 会保留斜杠形态（线协议编码依赖它），但上层
+    登记 session 归属时必须拿到点分名才能命中
+    :data:`session_ownership.INITIATING_METHODS`。本函数覆盖三种输入：
+
+    - 点分名原样返回（``session.prompt``）；
+    - legacy 斜杠名（``session/create`` → ``session.create``）；
+    - modern 线名（``sessions/prompt`` → ``session.prompt``，命名空间可能
+      与点分前缀不同，如 ``subagents/prompt`` → ``subagent.prompt``）。
+
+    无法映射的未知方法返回「斜杠转点分」的结果，由调用方自行判断是否命中。
+    """
+
+    name = _normalize_method(method)
+    if "/" not in name:
+        return name
+    if name in _WIRE_METHOD_TO_CANONICAL:
+        return _WIRE_METHOD_TO_CANONICAL[name]
+    namespace, _, wire = name.partition("/")
+    return f"{namespace}.{wire}"
 
 
 def _envelope(request: DshWireRequest) -> dict[str, Any]:
@@ -902,14 +1027,17 @@ def _decode_frame(raw: str) -> dict[str, Any]:
 
 
 __all__ = [
-    "Dialect",
     "LEGACY_EVENT_STREAMS",
     "METHOD_ARG_NAMES",
     "MODERN_EVENT_STREAMS",
-    "ProtocolMode",
+    "CallObserver",
+    "Dialect",
     "DshProtocolClient",
     "DshProtocolError",
     "DshWireRequest",
+    "PreCallObserver",
+    "ProtocolMode",
+    "canonical_method_name",
     "convert_mux_frame",
     "encode_legacy",
     "encode_modern",

@@ -169,7 +169,8 @@ class DshBridgeConfig(BaseConfig):
             default="all",
             description="事件订阅范围：all 接受全部 DSH session 事件；"
             "mofox_initiated 仅接受 MoFox 侧主动发起"
-            "（session.create / session.fork / session.prompt）的 session，"
+            "（session.create / session.fork / session.prompt / subagent.prompt）"
+            "的 session，"
             "用户在 DSH Web UI 直接新建对话的会话不再映射为 MoFox 流",
         )
 
@@ -184,17 +185,44 @@ class DshBridgeConfig(BaseConfig):
         idle_hours: float = Field(
             default=24.0,
             gt=0,
-            description="判定「无更新」的小时数（按 ChatStreams.last_active_time）",
+            description="判定「无更新」的小时数（按 ChatStreams.last_active_time 真实值）",
         )
         sweep_interval_minutes: float = Field(
             default=60.0,
             gt=0,
             description="巡检间隔分钟数",
         )
+        first_sweep_delay_seconds: float = Field(
+            default=30.0,
+            gt=0,
+            description="启动后首轮巡检的等待秒数；"
+            "保持较小值可避免重启后闲置流多等一个完整间隔",
+        )
         delete_messages: bool = Field(
             default=True,
             description="移除流时是否连同该流的历史消息一起删除；"
             "false 时仅删除流记录、保留 Messages 表中的消息",
+        )
+        destroy_after_turn_end: bool = Field(
+            default=False,
+            description="收到 turn/end 后是否立即销毁该 session 的消息流；"
+            "开启后不再等待 idle_hours 超时",
+        )
+        destroy_delay_seconds: float = Field(
+            default=0.0,
+            ge=0,
+            description="turn/end 后销毁流的延迟秒数；0 表示立即销毁。"
+            "仅在 destroy_after_turn_end 开启时生效",
+        )
+        summarize_before_destroy: bool = Field(
+            default=True,
+            description="销毁流之前是否生成并保留一份会话摘要（写入插件存储）；"
+            "关闭后销毁即彻底丢弃上下文",
+        )
+        summary_max_characters: int = Field(
+            default=2000,
+            gt=0,
+            description="会话摘要的最大字符数",
         )
 
     bridge: BridgeSection = Field(default_factory=BridgeSection)

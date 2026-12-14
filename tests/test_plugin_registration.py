@@ -68,7 +68,7 @@ def test_manifest_registers_adapter_and_response_action() -> None:
         for entry in manifest["include"]
     }
 
-    assert manifest["version"] == "1.1.1-1213"
+    assert manifest["version"] == "1.1.1-1214"
     assert len(manifest["include"]) == 12
     assert ("adapter", "dsh_adapter") in includes
     assert ("action", "dsh_respond") in includes
@@ -83,7 +83,7 @@ def test_dsh_bundle_metadata_registers_the_package_patch() -> None:
     patch = (root / "cordis.patch.yml").read_text(encoding="utf-8")
 
     assert package["name"] == "dsh-for-mofox-ada"
-    assert package["version"] == "1.1.1-1213"
+    assert package["version"] == "1.1.1-1214"
     assert package["type"] == "module"
     assert package["main"] == "index.js"
     assert package["dsh"]["bundle"] == {"patch": "./cordis.patch.yml"}
@@ -159,3 +159,136 @@ def test_plugin_wires_ownership_and_housekeeper() -> None:
     assert plugin.stream_housekeeper.platform == "dsh"
     assert plugin.stream_housekeeper.idle_seconds == 24 * 3600.0
     assert plugin.stream_housekeeper.delete_messages is True
+
+
+def test_stream_lifecycle_new_option_defaults() -> None:
+    """Issue #1 新增的销毁、摘要与 NDC 阻断配置默认值必须安全。"""
+
+    config = DshBridgeConfig()
+    lifecycle = config.stream_lifecycle
+
+    assert lifecycle.first_sweep_delay_seconds == 30.0
+    assert lifecycle.destroy_after_turn_end is False
+    assert lifecycle.destroy_delay_seconds == 0.0
+    assert lifecycle.summarize_before_destroy is True
+    assert lifecycle.summary_max_characters == 2000
+    assert not hasattr(lifecycle, "block_ndc_review")
+    with pytest.raises(ValidationError):
+        DshBridgeConfig(stream_lifecycle={"first_sweep_delay_seconds": 0})
+    with pytest.raises(ValidationError):
+        DshBridgeConfig(stream_lifecycle={"summary_max_characters": 0})
+    with pytest.raises(ValidationError):
+        DshBridgeConfig(stream_lifecycle={"destroy_delay_seconds": -1})
+
+
+def test_plugin_wires_disposer_and_summarizer() -> None:
+    """插件必须暴露摘要器与销毁器，且平台取自 Adapter 而非硬编码。"""
+
+    plugin = DshAdapterPlugin(DshBridgeConfig())
+
+    assert plugin.session_summarizer is not None
+    assert plugin.stream_disposer is not None
+    assert plugin.stream_housekeeper.platform == DshTransportAdapter.platform
+
+
+@pytest.mark.asyncio
+async def test_load_ownership_blocks_persistence_on_corruption() -> None:
+    """归属文件损坏时必须禁止后续写回，保留现场。"""
+
+    plugin = DshAdapterPlugin(DshBridgeConfig())
+
+    async def _broken_load(_store: str, _name: str) -> dict[str, object]:
+        raise ValueError("损坏")
+
+    plugin.session_ownership._load_func = _broken_load  # type: ignore[assignment]
+
+    await plugin._load_session_ownership()
+
+    assert plugin.session_ownership.persistence_blocked is True
+
+
+@pytest.mark.asyncio
+async def test_load_summarizer_logs_error_and_blocks_persistence_on_corruption() -> None:
+    """摘要文件损坏时不得调用 Logger.exception，且禁止后续写回。"""
+
+    plugin = DshAdapterPlugin(DshBridgeConfig())
+
+    async def _broken_load(_store: str, _name: str) -> dict[str, object]:
+        raise ValueError("损坏")
+
+    plugin.session_summarizer._load_func = _broken_load  # type: ignore[assignment]
+
+    await plugin._load_session_ownership()
+
+    assert plugin.session_summarizer.persistence_blocked is True
+
+
+@pytest.mark.asyncio
+async def test_pre_call_observer_registers_inflight_prompt() -> None:
+    """调用前观测者要预登记 session.prompt 的目标 session。"""
+
+    plugin = DshAdapterPlugin(DshBridgeConfig())
+
+    await plugin._observe_protocol_pre_call("session.prompt", {"sessionId": "s1"})
+
+    assert plugin.session_ownership.is_initiated("s1") is True
+    # in-flight 不落盘。
+    assert plugin.session_ownership.session_ids() == ()
+
+
+@pytest.mark.asyncio
+async def test_pre_call_observer_ignores_non_prompt_methods() -> None:
+    """非 session.prompt 调用不预登记（create/fork 的新 ID 要等响应）。"""
+
+    plugin = DshAdapterPlugin(DshBridgeConfig())
+
+    await plugin._observe_protocol_pre_call("session.create", {"sessionId": "s1"})
+    await plugin._observe_protocol_pre_call("session.fork", {"sessionId": "parent"})
+
+    assert plugin.session_ownership.is_initiated("s1") is False
+    assert plugin.session_ownership.is_initiated("parent") is False
+
+
+@pytest.mark.asyncio
+async def test_failed_prompt_rolls_back_inflight_registration() -> None:
+    """prompt 失败要撤销 in-flight 预登记，但不撤销已持久归属。"""
+
+    plugin = DshAdapterPlugin(DshBridgeConfig())
+    await plugin._observe_protocol_pre_call("session.prompt", {"sessionId": "s1"})
+    assert plugin.session_ownership.is_initiated("s1") is True
+
+    failed = AsyncMock()
+    failed.ok = False
+    failed.value = None
+    await plugin._observe_protocol_call("session.prompt", {"sessionId": "s1"}, failed)
+
+    assert plugin.session_ownership.is_initiated("s1") is False
+
+
+@pytest.mark.asyncio
+async def test_successful_call_marks_and_clears_inflight() -> None:
+    """成功调用要持久登记并清掉 in-flight 标记。"""
+
+    plugin = DshAdapterPlugin(DshBridgeConfig())
+    await plugin._observe_protocol_pre_call("session.prompt", {"sessionId": "s1"})
+
+    ok = AsyncMock()
+    ok.ok = True
+    ok.value = {"sessionId": "s1"}
+    await plugin._observe_protocol_call("session.prompt", {"sessionId": "s1"}, ok)
+
+    assert plugin.session_ownership.is_initiated("s1") is True
+    assert "s1" in plugin.session_ownership.session_ids()
+
+
+@pytest.mark.asyncio
+async def test_housekeeping_not_started_when_disabled() -> None:
+    """配置关闭时不启动巡检任务。"""
+
+    config = DshBridgeConfig()
+    config.stream_lifecycle.enabled = False
+    plugin = DshAdapterPlugin(config)
+
+    plugin._start_housekeeping()
+
+    assert plugin._housekeeping_task_info is None

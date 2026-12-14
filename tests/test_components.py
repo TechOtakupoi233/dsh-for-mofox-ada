@@ -320,3 +320,171 @@ async def test_owner_command_uses_owner_actor_for_approval(
         ("approval", ("approval-rpc", "allowed-once"), {"actor": "owner"})
     ]
     assert len(sent) == 1
+
+
+class _OwnershipStub:
+    """记录归属表调用的 double。"""
+
+    def __init__(self) -> None:
+        """初始化调用记录。"""
+
+        self.marked: list[str] = []
+
+    def snapshot(self) -> dict[str, Any]:
+        """返回可断言的快照。"""
+
+        return {"s1": {"session_id": "s1", "source": "session.prompt"}}
+
+    async def mark(self, session_id: str, *, source: str) -> bool:
+        """记录登记。"""
+
+        self.marked.append(session_id)
+        return len(self.marked) == 1
+
+
+class _SummarizerStub:
+    """记录摘要查询的摘要器 double。"""
+
+    def __init__(self) -> None:
+        """初始化查询记录。"""
+
+        self.queried: list[str] = []
+
+    def summaries(self, session_id: str) -> tuple[dict[str, Any], ...]:
+        """返回某 session 的摘要。"""
+
+        self.queried.append(session_id)
+        return ({"session_id": session_id, "summary": "内容"},)
+
+    def pending_sessions(self) -> tuple[str, ...]:
+        """返回有未落盘缓冲的 session。"""
+
+        return ("s1",)
+
+
+class _HousekeeperStub:
+    """记录手动巡检调用的巡检器 double。"""
+
+    def __init__(self) -> None:
+        """初始化调用记录。"""
+
+        self.swept = 0
+
+    async def sweep(self) -> Any:
+        """记录一次巡检。"""
+
+        self.swept += 1
+
+        class _Report:
+            @staticmethod
+            def to_dict() -> dict[str, Any]:
+                return {"scanned": 1, "deleted": []}
+
+        return _Report()
+
+
+class _GovernancePlugin(FakePlugin):
+    """为治理命令提供依赖的测试插件。"""
+
+    def __init__(self) -> None:
+        """初始化治理相关测试依赖。"""
+
+        super().__init__()
+        self.session_ownership = _OwnershipStub()
+        self.session_summarizer = _SummarizerStub()
+        self.stream_housekeeper = _HousekeeperStub()
+
+
+def _make_governance_command(plugin: _GovernancePlugin) -> DshAdapterCommand:
+    """构造治理命令实例。"""
+
+    return DshAdapterCommand(plugin, "owner-stream")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_ownership_command_reports_scope_and_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/dsh ownership`` 返回订阅范围与已登记 session。"""
+
+    sent: list[str] = []
+
+    async def _send_text(text: str, **_kwargs: Any) -> bool:
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr("plugins.dsh_adapter.components.send_text", _send_text)
+    plugin = _GovernancePlugin()
+    command = _make_governance_command(plugin)
+
+    success, _ = await command.handle_ownership()
+
+    assert success is True
+    assert "subscription_scope" in sent[0]
+    assert "s1" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_summaries_command_lists_session_summaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/dsh summaries <session_id>`` 返回该 session 的摘要。"""
+
+    sent: list[str] = []
+
+    async def _send_text(text: str, **_kwargs: Any) -> bool:
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr("plugins.dsh_adapter.components.send_text", _send_text)
+    plugin = _GovernancePlugin()
+    command = _make_governance_command(plugin)
+
+    success, _ = await command.handle_summaries("s1")
+
+    assert success is True
+    assert plugin.session_summarizer.queried == ["s1"]
+
+
+@pytest.mark.asyncio
+async def test_summaries_command_without_argument_lists_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """不带参数时返回有未落盘缓冲的 session。"""
+
+    sent: list[str] = []
+
+    async def _send_text(text: str, **_kwargs: Any) -> bool:
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr("plugins.dsh_adapter.components.send_text", _send_text)
+    plugin = _GovernancePlugin()
+    command = _make_governance_command(plugin)
+
+    success, _ = await command.handle_summaries()
+
+    assert success is True
+    assert "pending_sessions" in sent[0]
+
+
+@pytest.mark.asyncio
+async def test_sweep_command_triggers_manual_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/dsh sweep`` 立即触发一次巡检。"""
+
+    sent: list[str] = []
+
+    async def _send_text(text: str, **_kwargs: Any) -> bool:
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr("plugins.dsh_adapter.components.send_text", _send_text)
+    plugin = _GovernancePlugin()
+    command = _make_governance_command(plugin)
+
+    success, _ = await command.handle_sweep()
+
+    assert success is True
+    assert plugin.stream_housekeeper.swept == 1

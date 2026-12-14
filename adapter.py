@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from datetime import datetime
+import math
 import time
 from collections.abc import Callable
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from mofox_wire import CoreSink, MessageEnvelope
 from mofox_wire.types import UserRole
-
 from src.app.plugin_system.api.log_api import get_logger
 from src.core.components import BaseAdapter
 from src.core.components.types import PlatformSendResult
@@ -250,7 +250,7 @@ class DshTransportAdapter(BaseAdapter):
 
     name = "dsh_adapter"
     adapter_name = name
-    adapter_version = "1.1.1-1213"
+    adapter_version = "1.1.1-1214"
     description = "DeepSeek Harness 原生传输适配器"
     platform = "dsh"
 
@@ -270,6 +270,9 @@ class DshTransportAdapter(BaseAdapter):
         start_event_streams: bool | None = None,
         subscription_scope: SubscriptionScope | None = None,
         session_ownership: DshSessionOwnership | None = None,
+        stream_disposer: Any | None = None,
+        destroy_after_turn_end: bool | None = None,
+        destroy_delay_seconds: float | None = None,
         clock: Callable[[], float] = time.monotonic,
         **kwargs: Any,
     ) -> None:
@@ -319,6 +322,11 @@ class DshTransportAdapter(BaseAdapter):
             if session_ownership is not None
             else getattr(plugin, "session_ownership", None)
         )
+        if resolved_scope == "mofox_initiated" and resolved_ownership is None:
+            # fail-fast：缺归属表时静默放行会无声恢复全量订阅，违背止血目标。
+            raise ValueError(
+                "subscription_scope='mofox_initiated' 必须提供 session_ownership"
+            )
         if resolved_max_characters <= 0:
             raise ValueError("max_event_characters 必须大于 0")
         self.runtime = resolved_runtime
@@ -336,6 +344,25 @@ class DshTransportAdapter(BaseAdapter):
         self._start_event_streams = resolved_start_streams
         self._subscription_scope: SubscriptionScope = resolved_scope
         self._session_ownership = resolved_ownership
+        self._stream_disposer = stream_disposer or getattr(plugin, "stream_disposer", None)
+        self._destroy_after_turn_end = (
+            destroy_after_turn_end
+            if destroy_after_turn_end is not None
+            else getattr(getattr(plugin_config, "stream_lifecycle", None), "destroy_after_turn_end", False)
+        )
+        resolved_destroy_delay = (
+            destroy_delay_seconds
+            if destroy_delay_seconds is not None
+            else getattr(getattr(plugin_config, "stream_lifecycle", None), "destroy_delay_seconds", 0.0)
+        )
+        if (
+            isinstance(resolved_destroy_delay, bool)
+            or not isinstance(resolved_destroy_delay, (int, float))
+            or not math.isfinite(float(resolved_destroy_delay))
+            or float(resolved_destroy_delay) < 0
+        ):
+            raise ValueError("destroy_delay_seconds 必须是大于等于 0 的有限数值")
+        self._destroy_delay_seconds = float(resolved_destroy_delay)
         self._clock = clock
         self._aggregator = DshProgressAggregator(
             delivery_mode=resolved_delivery,
@@ -345,6 +372,7 @@ class DshTransportAdapter(BaseAdapter):
         self._progress_session_ids: set[str] = set()
         self._listener_id: str | None = None
         self._flush_task_info: Any | None = None
+        self._dispose_task_infos: dict[str, Any] = {}
 
     async def on_adapter_loaded(self) -> None:
         """注册 Runtime 监听器后按 mux、host 顺序启动两条 WebSocket 流。"""
@@ -389,6 +417,7 @@ class DshTransportAdapter(BaseAdapter):
 
         _logger.info("DSH Transport Adapter 正在停止")
         await self._cancel_flush_task()
+        await self._cancel_pending_dispose_tasks()
         try:
             await self.runtime.stop_event_stream("mux")
         finally:
@@ -471,18 +500,21 @@ class DshTransportAdapter(BaseAdapter):
         return self._subscription_scope
 
     def _accepts_session(self, session_id: Any) -> bool:
-        """按订阅范围判断是否放行该 session 的事件。
+        """按订阅范围判断是否放行该 session 的**入站**事件。
 
         ``all`` 放行全部事件；``mofox_initiated`` 只放行已由 MoFox 侧主动
-        发起（``session.create`` / ``session.fork`` / ``session.prompt``）
-        的 session，缺失 ``session_ownership`` 时退化为放行，避免误配置
-        导致 DSH 事件整体静默。
+        发起（``session.create`` / ``session.fork`` / ``session.prompt`` /
+        ``subagent.prompt``）的 session。
+
+        构造期已保证 ``mofox_initiated`` 必定持有 ``session_ownership``，因此
+        这里不存在静默降级为全量放行的路径。
         """
 
-        if self._subscription_scope == "all" or self._session_ownership is None:
+        if self._subscription_scope == "all":
             return True
         if not isinstance(session_id, str) or not session_id:
             return False
+        assert self._session_ownership is not None  # 构造期已校验
         return self._session_ownership.is_initiated(session_id)
 
     async def from_platform_message(
@@ -491,7 +523,7 @@ class DshTransportAdapter(BaseAdapter):
     ) -> MessageEnvelope:
         """把已脱敏的 DSH 事件转换为标准 incoming envelope。"""
 
-        received_at = datetime.fromisoformat(raw.received_at.replace("Z", "+00:00"))
+        received_at = datetime.fromisoformat(raw.received_at)
         if received_at.tzinfo is None:
             raise ValueError("received_at 必须包含时区")
         envelope: dict[str, Any] = {
@@ -525,6 +557,12 @@ class DshTransportAdapter(BaseAdapter):
             f"stream={event.stream}, sequence={event.sequence}, "
             f"payload_type={payload_type!r}, session_id={session_id!r}"
         )
+        # 生命周期收口必须先于订阅过滤：用户从 all 切到 mofox_initiated 后，
+        # 外部 session 残留的 pending 记录仍要能被 removed / resolved 事件清掉，
+        # 否则 interaction_registry 会永久残留 pending，进而让巡检永远保护该流。
+        is_removed = await self._settle_session_lifecycle(payload, payload_type, session_id)
+        if is_removed:
+            return
         if not self._accepts_session(session_id):
             _logger.debug(
                 "DSH 事件未订阅（非 MoFox 主动发起的 session），已丢弃: "
@@ -532,8 +570,27 @@ class DshTransportAdapter(BaseAdapter):
                 f"payload_type={payload_type!r}, session_id={session_id!r}"
             )
             return
+        await self._deliver_runtime_event(event, payload, payload_type)
+
+    async def _settle_session_lifecycle(
+        self,
+        payload: Any,
+        payload_type: Any,
+        session_id: Any,
+    ) -> bool:
+        """收口 session / 交互生命周期状态；返回 True 表示事件应就此结束。
+
+        状态清理（pending 交互与归属记录）**先于**订阅过滤执行，保证切换订阅
+        范围后外部会话的残留记录仍能被清掉。``removed`` 类事件到此为止；
+        ``resolved`` 类事件只做清理，之后仍按订阅范围决定是否渲染投递——
+        因此未订阅 session 的 resolved 帧不会产生入站消息。
+        """
+
         if payload_type in {"host/session-removed", "api-session/removed"}:
             if isinstance(session_id, str) and session_id:
+                self._cancel_pending_dispose(session_id)
+                if self._stream_disposer is not None:
+                    self._stream_disposer.discard_session(session_id)
                 await self.interaction_registry.mark_session_stale(session_id)
                 if self._session_ownership is not None:
                     try:
@@ -543,17 +600,28 @@ class DshTransportAdapter(BaseAdapter):
                             f"移除 session 归属记录失败: session_id={session_id!r}, {exc}"
                         )
                 _logger.info(f"DSH session 已移除，已清理 pending 交互: {session_id!r}")
-            return
+            return True
         if payload_type == "question/resolved":
             question_rpc_id = (
                 payload.get("questionRpcId") if isinstance(payload, dict) else None
             )
             if isinstance(question_rpc_id, str) and question_rpc_id:
                 await self.interaction_registry.resolve_question(question_rpc_id)
-        elif payload_type == "approval/resolved":
+            return False
+        if payload_type == "approval/resolved":
             approval_id = payload.get("approvalId") if isinstance(payload, dict) else None
             if isinstance(approval_id, str) and approval_id:
                 await self.interaction_registry.resolve_approval(approval_id)
+            return False
+        return False
+
+    async def _deliver_runtime_event(
+        self,
+        event: DshRuntimeEvent,
+        payload: Any,
+        payload_type: Any,
+    ) -> None:
+        """渲染已通过订阅过滤的事件并投递入站消息。"""
 
         rendered = render_dsh_event(event, self._max_event_characters)
         if rendered is None:
@@ -570,6 +638,10 @@ class DshTransportAdapter(BaseAdapter):
             f"immediate={rendered.immediate}, requires_response={rendered.requires_response}"
         )
         event_type = rendered.extra.get("dsh_session_event_type")
+        # 延迟销毁窗口内同一 session 收到新入站事件：取消待执行销毁任务。
+        self._cancel_pending_dispose(rendered.session_id)
+        if self._stream_disposer is not None:
+            self._stream_disposer.record_event(rendered.session_id, rendered.text)
         if event_type == "turn/end":
             self._progress_session_ids.discard(rendered.session_id)
         elif not rendered.immediate and self._progress_delivery == "aggregate":
@@ -597,6 +669,104 @@ class DshTransportAdapter(BaseAdapter):
                 f"event_type={outbound.extra.get('dsh_session_event_type')!r}"
             )
             await self.on_platform_message(outbound)
+        # 销毁必须在 turn/end 投递完成之后异步调度：先删流再投递会让框架
+        # 立刻重建流（等于没删），而同步延迟会阻塞所有 session 的事件监听。
+        if event_type == "turn/end":
+            self._schedule_dispose_session_stream(rendered.session_id)
+
+    def _schedule_dispose_session_stream(self, session_id: str) -> None:
+        """在投递完成后异步调度该 session 的流销毁任务。"""
+
+        if not self._destroy_after_turn_end or self._stream_disposer is None:
+            return
+        if not isinstance(session_id, str) or not session_id:
+            return
+        self._cancel_pending_dispose(session_id)
+        holder: dict[str, Any] = {}
+        try:
+            task_info = get_task_manager().create_task(
+                self._run_scheduled_dispose(session_id, holder),
+                name=f"dsh-dispose-stream:{session_id}",
+                daemon=True,
+            )
+        except Exception as exc:
+            _logger.warning(
+                f"调度消息流销毁任务失败: session_id={session_id!r}, {exc}"
+            )
+            return
+        holder["task_info"] = task_info
+        self._dispose_task_infos[session_id] = task_info
+
+    def _cancel_pending_dispose(self, session_id: str) -> None:
+        """取消某 session 尚未执行的销毁任务（延迟期间收到新事件时调用）。"""
+
+        info = self._dispose_task_infos.pop(session_id, None)
+        task_id = getattr(info, "task_id", None)
+        if task_id is None:
+            return
+        try:
+            get_task_manager().cancel_task(task_id)
+        except Exception as exc:
+            _logger.debug(
+                f"取消待执行的流销毁任务失败: session_id={session_id!r}, {exc}"
+            )
+
+    async def _run_scheduled_dispose(
+        self,
+        session_id: str,
+        holder: dict[str, Any],
+    ) -> None:
+        """执行调度销毁任务，并在结束时注销自身记录。"""
+
+        try:
+            await self._dispose_session_stream(session_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _logger.warning(
+                f"turn/end 后销毁消息流失败: session_id={session_id!r}, {exc}"
+            )
+        finally:
+            current = self._dispose_task_infos.get(session_id)
+            if current is not None and current is holder.get("task_info"):
+                self._dispose_task_infos.pop(session_id, None)
+
+    async def _cancel_pending_dispose_tasks(self) -> None:
+        """取消并等待所有待执行的流销毁任务（adapter 卸载时调用）。"""
+
+        infos = list(self._dispose_task_infos.values())
+        self._dispose_task_infos.clear()
+        if not infos:
+            return
+        task_manager = get_task_manager()
+        tasks: list[Any] = []
+        for info in infos:
+            task_id = getattr(info, "task_id", None)
+            if task_id is not None:
+                try:
+                    task_manager.cancel_task(task_id)
+                except Exception as exc:
+                    _logger.debug(f"取消流销毁任务失败: {exc}")
+            task = getattr(info, "task", None)
+            if task is not None:
+                tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _dispose_session_stream(self, session_id: str) -> None:
+        """turn/end 后按配置销毁该 session 的消息流（失败只记录日志）。"""
+
+        if self._stream_disposer is None:
+            return
+        try:
+            await self._stream_disposer.dispose(
+                session_id,
+                delay_seconds=self._destroy_delay_seconds,
+            )
+        except Exception as exc:
+            _logger.warning(
+                f"turn/end 后销毁消息流失败: session_id={session_id!r}, {exc}"
+            )
 
     async def _flush_loop(self) -> None:
         """按固定周期发送已到期的进度摘要。"""

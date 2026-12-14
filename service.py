@@ -10,6 +10,7 @@ from .adapter import DshInteractionResponder
 from .interactions import DshInteractionRegistry, DshPendingInteraction
 from .operations import DshOperationDispatcher
 from .session_ownership import DshSessionOwnership
+from .stream_disposal import DshSessionSummarizer, DshStreamDisposer
 from .stream_housekeeping import DshStreamHousekeeper
 
 
@@ -21,6 +22,8 @@ class _DshAdapterPluginProtocol(Protocol):
     interaction_responder: DshInteractionResponder
     session_ownership: DshSessionOwnership
     stream_housekeeper: DshStreamHousekeeper
+    session_summarizer: DshSessionSummarizer
+    stream_disposer: DshStreamDisposer
 
 
 def _interaction_audit_record(interaction: DshPendingInteraction) -> dict[str, Any]:
@@ -71,6 +74,31 @@ class DshAdapterService(BaseService):
         """返回插件共享的 DSH 消息流巡检器。"""
 
         return cast(_DshAdapterPluginProtocol, self.plugin).stream_housekeeper
+
+    @property
+    def session_summarizer(self) -> DshSessionSummarizer:
+        """返回插件共享的会话摘要器。"""
+
+        return cast(_DshAdapterPluginProtocol, self.plugin).session_summarizer
+
+    @property
+    def stream_disposer(self) -> DshStreamDisposer:
+        """返回插件共享的消息流销毁器。"""
+
+        return cast(_DshAdapterPluginProtocol, self.plugin).stream_disposer
+
+    async def dispose_session_stream(
+        self,
+        session_id: str,
+        *,
+        delay_seconds: float = 0.0,
+    ) -> bool:
+        """立即销毁指定 session 的消息流（可选先延迟）。"""
+
+        return await self.stream_disposer.dispose(
+            session_id,
+            delay_seconds=delay_seconds,
+        )
 
     async def sweep_idle_streams(self) -> dict[str, Any]:
         """立即执行一次空闲 DSH 消息流清理并返回结构化报告。"""

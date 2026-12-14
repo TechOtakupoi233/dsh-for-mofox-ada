@@ -12,8 +12,13 @@ from src.app.plugin_system.types import PermissionLevel
 from .adapter import DshInteractionResponder
 from .config import DshBridgeConfig
 from .interactions import DshInteractionRegistry, DshPendingInteraction
-from .operations import DshOperationDispatcher, READ_ONLY_OPERATIONS, SUPPORTED_OPERATIONS
+from .operations import (
+    READ_ONLY_OPERATIONS,
+    SUPPORTED_OPERATIONS,
+    DshOperationDispatcher,
+)
 from .session_ownership import DshSessionOwnership
+from .stream_disposal import DshSessionSummarizer
 from .stream_housekeeping import DshStreamHousekeeper
 
 _USAGE = """/dsh 用法：
@@ -38,6 +43,7 @@ _USAGE = """/dsh 用法：
     /dsh respond cancel <rpc_id>
     /dsh respond approval <rpc_id> <allow|reject>
     /dsh ownership
+    /dsh summaries [session_id]
     /dsh sweep
   /dsh help
 
@@ -53,6 +59,7 @@ class _DshAdapterPluginProtocol(Protocol):
     interaction_responder: DshInteractionResponder
     session_ownership: DshSessionOwnership
     stream_housekeeper: DshStreamHousekeeper
+    session_summarizer: DshSessionSummarizer
 
 
 def _plugin(component: BaseTool | BaseAction | BaseCommand) -> _DshAdapterPluginProtocol:
@@ -793,6 +800,24 @@ class DshAdapterCommand(BaseCommand):
                 "sessions": plugin.session_ownership.snapshot(),
             }
             return await self._reply_result(result)
+        except Exception as exc:
+            return await self._reply_error(exc)
+
+    @cmd_route("summaries", "[session_id]")
+    async def handle_summaries(self, session_id: str = "") -> tuple[bool, str]:
+        """查看已落盘的会话摘要。"""
+
+        plugin = _plugin(self)
+        try:
+            if session_id:
+                return await self._reply_result(
+                    {"session_id": session_id, "summaries": list(
+                        plugin.session_summarizer.summaries(session_id)
+                    )}
+                )
+            return await self._reply_result(
+                {"pending_sessions": list(plugin.session_summarizer.pending_sessions())}
+            )
         except Exception as exc:
             return await self._reply_error(exc)
 

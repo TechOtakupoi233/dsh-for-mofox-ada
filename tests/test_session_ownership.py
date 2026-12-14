@@ -81,11 +81,14 @@ def test_extract_create_and_fork_result_ids() -> None:
     ) == ("child",)
 
 
-def test_extract_dedupes_and_bounds_result_scan() -> None:
-    """结果扫描要去重，并且不会无限递归。"""
+def test_extract_dedupes_top_level_ids() -> None:
+    """顶层可读位置的结果 ID 要去重，且不扫描列表与深层嵌套。"""
 
     value = {
-        "items": [{"sessionId": "a"}, {"sessionId": "a"}, {"sessionId": "b"}],
+        "sessionId": "a",
+        "session_id": "a",
+        "id": "b",
+        "items": [{"sessionId": "in-list"}],
         "deep": {"l1": {"l2": {"l3": {"l4": {"l5": {"sessionId": "too-deep"}}}}}},
     }
 
@@ -170,3 +173,132 @@ async def test_load_rejects_corrupted_payload() -> None:
     }
     with pytest.raises(ValueError):
         await ownership.load()
+
+
+def test_extract_reads_top_level_id() -> None:
+    """顶层 ``{"id": ...}`` 必须被提取（DSH create 结果的常见形状）。"""
+
+    assert extract_initiated_session_ids(
+        "session.create", {}, ok=True, value={"id": "s1"}
+    ) == ("s1",)
+
+
+def test_fork_result_does_not_pollute_parent_session() -> None:
+    """session.fork 结果带父会话时只返回新子会话，不污染父会话。"""
+
+    result = extract_initiated_session_ids(
+        "session.fork",
+        {"sessionId": "parent-web"},
+        ok=True,
+        value={
+            "sessionId": "child-1",
+            "source": {"sessionId": "parent-web"},
+            "parent": {"sessionId": "parent-web"},
+            "parentSession": "parent-web",
+            "origin": {"sessionId": "parent-web"},
+        },
+    )
+
+    assert result == ("child-1",)
+    assert "parent-web" not in result
+
+
+def test_extract_does_not_scan_deep_nesting_or_lists() -> None:
+    """不做无差别深度递归：深层与列表里的 session ID 一律不提取。"""
+
+    assert extract_initiated_session_ids(
+        "session.create",
+        {},
+        ok=True,
+        value={
+            "a": {"b": {"c": {"sessionId": "deep"}}},
+            "items": [{"sessionId": "in-list"}],
+        },
+    ) == ()
+
+
+def test_extract_reads_nested_session_and_data_wrappers() -> None:
+    """``{"session": {...}}`` 与 ``{"data": ...}`` 包装形状都要支持。"""
+
+    assert extract_initiated_session_ids(
+        "session.create", {}, ok=True, value={"session": {"id": "created"}}
+    ) == ("created",)
+    assert extract_initiated_session_ids(
+        "session.create", {}, ok=True, value={"data": {"sessionId": "d1"}}
+    ) == ("d1",)
+    assert extract_initiated_session_ids(
+        "session.create", {}, ok=True, value={"data": {"session": {"id": "d2"}}}
+    ) == ("d2",)
+
+
+def test_subagent_prompt_registers_child_session() -> None:
+    """subagent.prompt 派生的子会话要登记，父会话不登记。"""
+
+    result = extract_initiated_session_ids(
+        "subagent.prompt",
+        {"parentSessionId": "parent-1"},
+        ok=True,
+        value={"childSessionId": "child-1"},
+    )
+
+    assert result == ("child-1",)
+    assert "parent-1" not in result
+
+
+def test_inflight_registration_is_visible_to_is_initiated() -> None:
+    """in-flight 预登记的 session 也要能被 is_initiated 放行。"""
+
+    ownership = _make_ownership(_MemoryStore())
+
+    assert ownership.is_initiated("s1") is False
+    ownership.mark_inflight("s1")
+    assert ownership.is_initiated("s1") is True
+    ownership.discard_inflight("s1")
+    assert ownership.is_initiated("s1") is False
+
+
+def test_inflight_does_not_persist() -> None:
+    """in-flight 预登记不落盘，避免把未确认的会话写进持久化文件。"""
+
+    store = _MemoryStore()
+    ownership = _make_ownership(store)
+    ownership.mark_inflight("s1")
+
+    assert store.data == {}
+    assert ownership.session_ids() == ()
+
+
+def test_concurrent_inflight_uses_reference_count() -> None:
+    """同一 session 并发预登记时，单次释放不得清掉仍在进行的保护。"""
+
+    ownership = _make_ownership(_MemoryStore())
+    ownership.mark_inflight("s1")
+    ownership.mark_inflight("s1")
+    assert ownership.inflight_count("s1") == 2
+
+    ownership.discard_inflight("s1")
+    assert ownership.is_initiated("s1") is True
+    assert ownership.inflight_count("s1") == 1
+
+    ownership.discard_inflight("s1")
+    assert ownership.is_initiated("s1") is False
+    assert ownership.inflight_count("s1") == 0
+    # 多余的释放不应变成负数。
+    ownership.discard_inflight("s1")
+    assert ownership.inflight_count("s1") == 0
+
+
+@pytest.mark.asyncio
+async def test_block_persistence_refuses_to_overwrite_corrupted_file() -> None:
+    """加载失败后必须拒绝写回，保留损坏现场。"""
+
+    store = _MemoryStore()
+    ownership = _make_ownership(store)
+    ownership.block_persistence()
+
+    assert ownership.persistence_blocked is True
+    with pytest.raises(RuntimeError):
+        await ownership.mark("s1", source="session.create")
+    # 内存状态必须回滚，且不得写坏原文件。
+    assert ownership.session_ids() == ()
+    assert store.data == {}

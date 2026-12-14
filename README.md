@@ -6,7 +6,7 @@
 内部能力，而是完整保留 DSH 官方边界：任意一元 RPC、同源 HTTP、CLI 参数、
 profile、长期进程、下行事件和 `DSH_HOME` 数据。
 
-当前发布版本：`1.1.1-1213`。
+当前发布版本：`1.1.1-1214`。
 
 ## 双版本协议支持
 
@@ -126,7 +126,12 @@ subscription_scope = "all"               # all 订阅全部 session；mofox_init
 enabled = true                           # 是否自动移除长期无更新的 DSH 私聊流
 idle_hours = 24.0                        # 判定「无更新」的小时数
 sweep_interval_minutes = 60.0            # 巡检间隔
+first_sweep_delay_seconds = 30.0         # 启动后首轮巡检的等待秒数（保持较小值，避免闲置流多等一个间隔）
 delete_messages = true                   # 移除流时是否连同该流历史消息一起删除
+destroy_after_turn_end = false           # 收到 turn/end 后是否立即销毁该 session 的流
+destroy_delay_seconds = 0.0              # turn/end 后销毁的延迟秒数；0 表示立即销毁
+summarize_before_destroy = true          # 销毁前是否生成并保留会话摘要
+summary_max_characters = 2000            # 会话摘要最大字符数
 
 [mutual_control]
 enabled = false                          # 关闭时 MoFox 仍可控制 DSH，DSH 不能向 MoFox 发消息
@@ -207,15 +212,23 @@ MoFox 私聊流并灌入事件。把 `[interaction].subscription_scope` 设为
 `"mofox_initiated"` 后，Adapter 只放行 **MoFox 侧主动发起** 的 session：
 
 - MoFox 成功调用过 `session.create` / `session.fork` 的会话；
-- MoFox 成功调用过 `session.prompt` 的会话（含 Adapter 把私聊流文本转成的 prompt）。
+- MoFox 成功调用过 `session.prompt` 的会话（含 Adapter 把私聊流文本转成的 prompt）；
+- MoFox 成功调用过 `subagent.prompt` 派生的子会话。
 
 其余 session 的事件在 Adapter 入口直接丢弃：既不会渲染成入站消息，也不会登记
 pending question / approval。归属关系写在插件 JSON store（`dsh_adapter` /
 `session_ownership`）里，**重启后仍然有效**；收到 `host/session-removed` 或
 `api-session/removed` 时自动清理对应记录。
 
+`session.fork` 与 `subagent.prompt` 的 payload 里带的是**父会话**，不会被登记——
+父会话可能是你在 DSH Web UI 自建的，登记它会让外部会话被误判成 MoFox 侧会话。
+
 用 `/dsh ownership` 查看当前订阅范围与已登记的 session 列表。默认
 `subscription_scope = "all"`，保持既有全量行为。
+
+> 生命周期事件（`session-removed` / `question/resolved` / `approval/resolved`）
+> 的状态收口**先于**订阅过滤执行：从 `all` 切到 `mofox_initiated` 后，外部会话
+> 残留的 pending 记录仍会被正常清掉，不会永久滞留。
 
 ### 自动移除 24 小时内无更新的消息流
 
@@ -224,25 +237,61 @@ pending question / approval。归属关系写在插件 JSON store（`dsh_adapter
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 是否启用自动清理 |
-| `idle_hours` | `24.0` | 无更新判定阈值，按 `ChatStreams.last_active_time` 计算 |
+| `idle_hours` | `24.0` | 无更新判定阈值，按 `ChatStreams.last_active_time` **真实值**计算 |
 | `sweep_interval_minutes` | `60.0` | 巡检间隔 |
+| `first_sweep_delay_seconds` | `30.0` | 启动后首轮巡检等待秒数 |
 | `delete_messages` | `true` | `true` 连同该流消息一起删除；`false` 仅删除流记录 |
+| `destroy_after_turn_end` | `false` | 收到 `turn/end` 后立即销毁该 session 的流 |
+| `destroy_delay_seconds` | `0.0` | `turn/end` 后销毁的延迟秒数 |
+| `summarize_before_destroy` | `true` | 销毁前生成并保留会话摘要 |
+| `summary_max_characters` | `2000` | 会话摘要最大字符数 |
 
-巡检逻辑：
+巡检逻辑（两阶段核验）：
 
 1. `stream_api.get_stream_ids_from_db("private")` 列出 DB 中的私聊流；
-2. 先 `clear_stream_cache` 再 `get_stream_info`（`get_stream_info` 带 `alru_cache`，
-   不失效缓存会读到过期的活跃时间而误删活跃流）；
-3. 只处理 `platform == "dsh"` 且距今超过 `idle_hours` 的流；
-4. `stream_api.delete_stream(stream_id, delete_messages=...)` 移除，并同步清掉
-   该 session 的归属记录。
+2. `get_stream_info(stream_id)` 读不可变元数据，**先按 `platform == "dsh"` 过滤**——
+   非 DSH 流立即跳过，全程不触碰其内存状态；
+3. 缓存里的 `last_active_time` 未超时则直接跳过；
+4. 缓存显示超时后进入两阶段核验：
+   - **阶段 A**：`get_stream(stream_id)` 纯内存查表。流正在处理
+     （`is_chatter_processing`）或有未读消息，立即保护跳过；内存活跃时间未超时则跳过；
+   - **阶段 B**：`build_stream_from_database(stream_id)` 直查 DB，绕过缓存。
+     流已不存在或真实活跃时间未超时，一律跳过；
+5. 仅在真实 DB 活跃时间确认超时后，才 `delete_stream(stream_id, delete_messages=...)`，
+   并同步清掉该 session 的归属记录。
 
-安全边界：`last_active_time` 无法解析时保守跳过；存在 pending question / approval
-的 session 对应流不删除；其他平台的流一律不碰。`/dsh sweep` 可立即手动触发一次
+> **为什么不用 `clear_stream_cache`**：框架的 `clear_cache` / `delete_stream` /
+> `_update_stream_active_time` 都不会失效 `get_stream_info` 的 `@alru_cache`，
+> 调用它既读不到真实活跃时间，又会把**全平台**私聊流的内存 `ChatStream`、
+> `StreamContext` 与流级锁全部驱逐。因此本插件全程零 `clear_stream_cache` 调用。
+
+安全边界：`last_active_time` 无法解析或非有限值（`NaN` / `inf`）时保守跳过；
+存在 pending question / approval 的 session 对应流不删除；保护集合无法完整构建时
+**中止本次巡检且零删除**；其他平台的流一律不碰。`/dsh sweep` 可立即手动触发一次
 巡检并返回扫描、删除、保护与错误计数。
 
 > `delete_messages = true` 会真正删除 `Messages` 表里该流的历史消息，**不可恢复**。
 > 只想清理流记录时把它设为 `false`。
+
+### 立即销毁与会话摘要
+
+`destroy_after_turn_end = true` 时，收到 `turn/end` 并完成入站投递后，会**异步调度**
+销毁该 session 的消息流，不再等 `idle_hours` 超时；`destroy_delay_seconds` 可加延迟。
+延迟窗口内同一 session 收到新入站事件会取消待执行销毁任务；adapter 卸载时会取消并
+等待所有待执行销毁任务。销毁前若该 session 仍有 pending 交互，或内存流正在处理 /
+存在未读消息，会放弃本次销毁，避免抢删未消费消息。
+
+`summarize_before_destroy = true`（默认）会在销毁前把该 session 已渲染的事件文本
+生成一份有上限的摘要，落盘到插件 JSON store（`dsh_adapter` / `session_summaries`），
+用 `/dsh summaries [session_id]` 查看。摘要失败**不会阻塞销毁**——否则一条存储异常
+会让流永远删不掉。摘要是**有损**的：目的是流被销毁后仍能回溯会话大致内容。
+未落盘摘要缓冲有上界（单 session 滚动保留尾部、活跃缓冲 session 数有上限），
+不会随事件无界增长。
+
+> Issue #1 提到的「阻止 dsh 类消息流被 NDC 事件回看」属于 NDC 插件 / 框架层能力：
+> 框架的 `load_and_clear_context` 会连同 `unread_messages` 一起清空，对刚收到消息的
+> 流调用会误清未消费消息。本插件不提供该开关，改由 `subscription_scope="mofox_initiated"`、
+> 摘要后销毁流与闲置流自动清理，从源头减少 DSH 流残留与回看带来的 token 消耗。
 
 ## 聊天命令
 
@@ -271,6 +320,8 @@ pending question / approval。归属关系写在插件 JSON store（`dsh_adapter
 /dsh respond approval APPROVAL_RPC_ID allow
 /dsh respond approval APPROVAL_RPC_ID reject
 /dsh ownership
+/dsh summaries
+/dsh summaries SESSION_ID
 /dsh sweep
 ```
 

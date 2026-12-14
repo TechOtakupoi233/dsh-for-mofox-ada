@@ -225,6 +225,74 @@ async def respond_approval(rpc_id: str, outcome: str) -> dict[str, Any]: ...
 `list_pending()` 返回 `rpc_id`、`session_id`、`kind`、`state`、`approval_id`，不返回题面或
 凭据。Service 的 actor 始终为 `service`，调用者不能伪造 Owner；因此 `ask` 策略下只能拒绝。
 
+## 订阅范围与消息流治理
+
+### 订阅范围
+
+`[interaction].subscription_scope` 决定 Adapter 放行哪些 DSH session 的事件：
+
+| 值 | 行为 |
+| --- | --- |
+| `all`（默认） | 放行全部 session 事件，保持既有全量行为 |
+| `mofox_initiated` | 只放行 MoFox 主动发起的 session |
+
+「MoFox 主动发起」指成功调用过 `session.create` / `session.fork` / `session.prompt` /
+`subagent.prompt` 的会话。`session.fork` 与 `subagent.prompt` 的 payload 带的是父会话，
+不会被登记。归属关系持久化在插件 JSON store（`dsh_adapter` / `session_ownership`），
+重启后仍有效。
+
+### 命令
+
+```text
+/dsh ownership                     # 查看订阅范围与已登记 session
+/dsh summaries [session_id]        # 查看已落盘的会话摘要
+/dsh sweep                         # 立即执行一次闲置流巡检
+```
+
+### Service 治理接口
+
+```python
+@property
+def session_ownership(self) -> DshSessionOwnership: ...
+@property
+def stream_housekeeper(self) -> DshStreamHousekeeper: ...
+@property
+def session_summarizer(self) -> DshSessionSummarizer: ...
+@property
+def stream_disposer(self) -> DshStreamDisposer: ...
+
+async def dispose_session_stream(self, session_id: str, *, delay_seconds: float = 0.0) -> bool: ...
+async def sweep_idle_streams(self) -> dict[str, Any]: ...
+```
+
+`dispose_session_stream()` 先按配置生成摘要再
+删流；`sweep_idle_streams()` 返回 `scanned` / `candidates` / `deleted` / `protected` /
+`errors`。
+
+### `[stream_lifecycle]` 配置
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 是否启用自动清理 |
+| `idle_hours` | `24.0` | 无更新判定阈值 |
+| `sweep_interval_minutes` | `60.0` | 巡检间隔 |
+| `first_sweep_delay_seconds` | `30.0` | 启动后首轮巡检等待秒数 |
+| `delete_messages` | `true` | 是否连同消息一起删除（不可恢复） |
+| `destroy_after_turn_end` | `false` | `turn/end` 后立即销毁流 |
+| `destroy_delay_seconds` | `0.0` | `turn/end` 后销毁延迟 |
+| `summarize_before_destroy` | `true` | 销毁前生成会话摘要 |
+| `summary_max_characters` | `2000` | 摘要最大字符数 |
+
+巡检采用两阶段核验：`get_stream_info` 过滤 platform → `get_stream` 查内存实时态 →
+`build_stream_from_database` 删前直查 DB → 确认超时才 `delete_stream`。全程**不调用**
+`clear_stream_cache`（框架的 `clear_cache` 不会失效 `get_stream_info` 的 `alru_cache`，
+调用它只会驱逐全平台流的内存状态）。保护集合无法完整构建时中止巡检且零删除。
+
+> `turn/end` 触发的销毁在投递完成后**异步调度**，不阻塞事件监听循环；销毁前会检查
+> session 无 pending 交互、内存流非 `is_chatter_processing` 且无未读消息，否则放弃
+> 本次销毁。阻止 NDC 定时回看活跃流属于 NDC 插件 / 框架层能力，本插件通过
+> `subscription_scope="mofox_initiated"`、摘要后销毁流与闲置流自动清理从源头减少残留。
+
 ## HTTP 下载与非 RPC 接口
 
 当 MoFox `[mutual_control].enabled = true` 时，DSH 侧的 `mofox_send` 工具可调用：

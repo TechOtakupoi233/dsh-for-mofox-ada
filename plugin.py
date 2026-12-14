@@ -12,6 +12,7 @@ from src.app.plugin_system.api.log_api import get_logger
 from src.app.plugin_system.base import BasePlugin, register_plugin
 from src.kernel.concurrency import get_task_manager
 
+from .adapter import DshInteractionResponder, DshTransportAdapter
 from .components import (
     DshAdapterCommand,
     DshHeadlessAction,
@@ -22,7 +23,6 @@ from .components import (
     DshQueryTool,
     DshRpcAction,
 )
-from .adapter import DshInteractionResponder, DshTransportAdapter
 from .config import DshBridgeConfig
 from .interactions import DshInteractionRegistry
 from .operations import DshOperationDispatcher
@@ -30,6 +30,7 @@ from .router import DshAdapterRouter
 from .runtime import DshBridgeRuntime, DshRuntimeOptions
 from .service import DshAdapterService
 from .session_ownership import DshSessionOwnership, extract_initiated_session_ids
+from .stream_disposal import DshSessionSummarizer, DshStreamDisposer
 from .stream_housekeeping import DshStreamHousekeeper
 
 logger = get_logger("dsh_adapter", display="DSH Adapter")
@@ -58,7 +59,7 @@ class DshAdapterPlugin(BasePlugin):
 
     plugin_name = "dsh_adapter"
     plugin_description = "DeepSeek Harness 全能力适配器"
-    plugin_version = "1.1.1-1213"
+    plugin_version = "1.1.1-1214"
     configs = [DshBridgeConfig]
 
     def __init__(self, config: DshBridgeConfig | None = None) -> None:
@@ -101,14 +102,50 @@ class DshAdapterPlugin(BasePlugin):
         )
         self.session_ownership = DshSessionOwnership()
         self.runtime.protocol.set_call_observer(self._observe_protocol_call)
+        self.runtime.protocol.set_pre_call_observer(self._observe_protocol_pre_call)
         lifecycle = resolved_config.stream_lifecycle
+        self.session_summarizer = DshSessionSummarizer(
+            max_characters=lifecycle.summary_max_characters
+        )
         self.stream_housekeeper = DshStreamHousekeeper(
+            platform=DshTransportAdapter.platform,
             idle_seconds=lifecycle.idle_hours * 3600.0,
             delete_messages=lifecycle.delete_messages,
             ownership=self.session_ownership,
             protected_session_ids=self._pending_session_ids,
+            summarizer=self.session_summarizer,
+            summarize_before_destroy=lifecycle.summarize_before_destroy,
+        )
+        self.stream_disposer = DshStreamDisposer(
+            platform=DshTransportAdapter.platform,
+            delete_messages=lifecycle.delete_messages,
+            summarize=lifecycle.summarize_before_destroy,
+            summarizer=self.session_summarizer,
+            is_session_protected=self._is_session_protected,
+            ownership=self.session_ownership,
         )
         self._housekeeping_task_info: Any | None = None
+
+    async def _observe_protocol_pre_call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """在 RPC 发出前预登记 in-flight 的 ``session.prompt`` 目标会话。
+
+        DSH 可能在 HTTP 响应返回前就经 WebSocket 推送早期事件；只靠响应后
+        登记会让这些事件在 ``mofox_initiated`` 范围下被误丢弃。仅处理调用
+        前已知 ``sessionId`` 的 ``session.prompt``，``create`` / ``fork`` 的
+        新会话 ID 要等响应，无法预登记。
+        """
+
+        if method != "session.prompt" or not isinstance(payload, dict):
+            return
+        for key in ("sessionId", "session_id"):
+            raw = payload.get(key)
+            if isinstance(raw, str) and raw.strip():
+                self.session_ownership.mark_inflight(raw.strip())
+                return
 
     async def _observe_protocol_call(
         self,
@@ -116,22 +153,40 @@ class DshAdapterPlugin(BasePlugin):
         payload: dict[str, Any],
         result: Any,
     ) -> None:
-        """把 MoFox 侧成功的会话动作登记为「MoFox 主动发起」的 session。"""
+        """把 MoFox 侧成功的会话动作登记为「MoFox 主动发起」的 session。
 
+        ``method`` 已由协议层 :func:`canonical_method_name` 归一为点分名。
+        调用失败时回滚此前预登记的 in-flight session（仅当它此前未归属）。
+        """
+
+        ok = bool(getattr(result, "ok", False))
         session_ids = extract_initiated_session_ids(
             method,
             payload,
-            ok=bool(getattr(result, "ok", False)),
+            ok=ok,
             value=getattr(result, "value", None),
         )
         for session_id in session_ids:
             await self.session_ownership.mark(session_id, source=method)
+            self.session_ownership.discard_inflight(session_id)
+        if not ok and method == "session.prompt" and isinstance(payload, dict):
+            for key in ("sessionId", "session_id"):
+                raw = payload.get(key)
+                if isinstance(raw, str) and raw.strip():
+                    # in-flight 是独立集合，撤销它不影响已持久化的归属记录。
+                    self.session_ownership.discard_inflight(raw.strip())
+                    return
 
     async def _pending_session_ids(self) -> list[str]:
         """返回存在 pending 交互的 session ID，供消息流清理跳过。"""
 
         pending = await self.interaction_registry.list_pending()
         return [item.session_id for item in pending]
+
+    async def _is_session_protected(self, session_id: str) -> bool:
+        """判断指定 session 是否仍有 pending 交互。"""
+
+        return bool(await self.interaction_registry.list_pending(session_id))
 
     @staticmethod
     def _resolve_path(raw_path: str) -> Path:
@@ -208,13 +263,30 @@ class DshAdapterPlugin(BasePlugin):
         logger.info("DSH Adapter 运行时已关闭")
 
     async def _load_session_ownership(self) -> None:
-        """加载 session 归属记录；数据损坏时降级为空表并告警。"""
+        """加载 session 归属记录；数据损坏时明确报错并禁止后续写回。
 
+        损坏时**不能**静默按空表启动后继续写：首次 ``mark`` 会用只有 1 条
+        记录的新表覆盖掉损坏的原文件，彻底销毁排查与恢复的可能。
+        """
+
+        try:
+            await self.session_summarizer.load()
+        except Exception as exc:
+            self.session_summarizer.block_persistence()
+            logger.error(
+                "DSH 会话摘要加载失败：已禁止后续写回以保留损坏现场；"
+                f"后续摘要不会覆盖历史记录: {exc}",
+                exc_info=True,
+            )
         try:
             await self.session_ownership.load()
         except Exception as exc:
-            logger.warning(
-                f"DSH session 归属记录加载失败，已按空表启动: {exc}"
+            self.session_ownership.block_persistence()
+            logger.error(
+                "DSH session 归属记录加载失败：已禁止后续写回以保留损坏现场。"
+                "mofox_initiated 范围下历史会话将无法匹配，请修复或备份后删除 "
+                f"session_ownership.json 再重启插件: {exc}",
+                exc_info=True,
             )
 
     def _start_housekeeping(self) -> None:
@@ -228,7 +300,10 @@ class DshAdapterPlugin(BasePlugin):
         if self._housekeeping_task_info is not None:
             return
         self._housekeeping_task_info = get_task_manager().create_task(
-            self.stream_housekeeper.run(lifecycle.sweep_interval_minutes * 60.0),
+            self.stream_housekeeper.run(
+                lifecycle.sweep_interval_minutes * 60.0,
+                first_delay_seconds=lifecycle.first_sweep_delay_seconds,
+            ),
             name="dsh-stream-housekeeping",
             daemon=True,
         )

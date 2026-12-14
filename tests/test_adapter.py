@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -10,7 +11,10 @@ import pytest
 from plugins.dsh_adapter.adapter import DshInteractionResponder, DshTransportAdapter
 from plugins.dsh_adapter.client import DshRpcResult
 from plugins.dsh_adapter.event_messages import RenderedDshEvent
-from plugins.dsh_adapter.interactions import DshInteractionRegistry
+from plugins.dsh_adapter.interactions import (
+    DshInteractionRegistry,
+    DshPendingInteraction,
+)
 from plugins.dsh_adapter.runtime import DshRuntimeEvent
 from plugins.dsh_adapter.session_ownership import DshSessionOwnership
 from src.core.transport.message_receive.utils import extract_stream_id
@@ -920,3 +924,366 @@ async def test_session_removed_clears_pending_and_ownership() -> None:
 
     assert await registry.list_pending() == []
     assert ownership.is_initiated("mofox-session") is False
+
+
+def test_mofox_initiated_scope_requires_ownership() -> None:
+    """mofox_initiated 缺归属表时必须构造期失败，禁止静默退化为全量放行。"""
+
+    registry = DshInteractionRegistry(load_func=_load_empty, save_func=_save_memory)
+
+    with pytest.raises(ValueError, match="session_ownership"):
+        DshTransportAdapter(
+            core_sink=AsyncMock(),
+            runtime=_RuntimeStub(),
+            interaction_registry=registry,
+            subscription_scope="mofox_initiated",
+            session_ownership=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_events_clean_up_foreign_pending_after_scope_switch() -> None:
+    """切到 mofox_initiated 后，外部会话残留 pending 仍要能被生命周期事件收口。"""
+
+    sink = AsyncMock()
+    adapter, registry, _ownership = await _make_scoped_adapter(
+        sink,
+        scope="mofox_initiated",
+        initiated_session_ids=(),
+    )
+    # 模拟切换前（all 模式）遗留的外部会话 pending 记录。
+    await registry.upsert(
+        DshPendingInteraction.from_runtime_event(
+            _make_event(
+                rpc_id="foreign-question",
+                payload_type="question/requested",
+                session_id="user-session",
+                questions=[],
+            )
+        )
+    )
+    assert len(await registry.list_pending("user-session")) == 1
+
+    # resolved / removed 必须先于订阅过滤执行，否则 pending 永久残留，
+    # 进而让巡检永远保护该流。
+    await adapter._handle_runtime_event(
+        _make_event(
+            rpc_id="resolved-1",
+            payload_type="question/resolved",
+            session_id="user-session",
+            questionRpcId="foreign-question",
+        )
+    )
+    assert await registry.list_pending() == []
+
+    await registry.upsert(
+        DshPendingInteraction.from_runtime_event(
+            _make_event(
+                rpc_id="foreign-approval",
+                payload_type="approval/requested",
+                session_id="user-session",
+                approvalId="a-1",
+            )
+        )
+    )
+    await adapter._handle_runtime_event(
+        _make_event(
+            rpc_id="removed-1",
+            payload_type="api-session/removed",
+            session_id="user-session",
+        )
+    )
+    assert await registry.list_pending() == []
+    # 生命周期收口不得产生任何入站消息。
+    sink.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_approval_resolved_cleans_up_foreign_pending() -> None:
+    """approval/resolved 同样必须先于订阅过滤收口。"""
+
+    sink = AsyncMock()
+    adapter, registry, _ownership = await _make_scoped_adapter(
+        sink,
+        scope="mofox_initiated",
+        initiated_session_ids=(),
+    )
+    await registry.upsert(
+        DshPendingInteraction.from_runtime_event(
+            _make_event(
+                rpc_id="foreign-approval",
+                payload_type="approval/requested",
+                session_id="user-session",
+                approvalId="a-1",
+            )
+        )
+    )
+
+    await adapter._handle_runtime_event(
+        _make_event(
+            rpc_id="approval-resolved-1",
+            payload_type="approval/resolved",
+            session_id="user-session",
+            approvalId="a-1",
+        )
+    )
+
+    assert await registry.list_pending() == []
+    # 未订阅 session 的 resolved 帧只收口状态，不产生入站消息。
+    sink.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_removed_events_never_deliver_inbound_messages() -> None:
+    """session-removed 只做状态清理，不渲染、不投递入站消息。"""
+
+    sink = AsyncMock()
+    adapter, _registry, _ownership = await _make_scoped_adapter(
+        sink,
+        scope="mofox_initiated",
+        initiated_session_ids=("mofox-session",),
+    )
+
+    await adapter._handle_runtime_event(
+        _make_event(
+            rpc_id="removed-own",
+            payload_type="host/session-removed",
+            session_id="mofox-session",
+        )
+    )
+
+    sink.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_inflight_session_events_are_accepted() -> None:
+    """in-flight 预登记的 session 事件必须放行（prompt 早期事件竞态）。"""
+
+    sink = AsyncMock()
+    adapter, _registry, ownership = await _make_scoped_adapter(
+        sink,
+        scope="mofox_initiated",
+        initiated_session_ids=(),
+    )
+    ownership.mark_inflight("early-session")
+
+    await adapter._handle_runtime_event(
+        _make_progress_event(session_id="early-session", event_type="user/message")
+    )
+
+    sink.send.assert_awaited_once()
+
+
+class _RecordingDisposer:
+    """记录销毁调用、可被阻塞/取消的销毁器 double。"""
+
+    def __init__(
+        self,
+        *,
+        events: list[str] | None = None,
+        block: asyncio.Event | None = None,
+    ) -> None:
+        self.calls: list[tuple[str, float]] = []
+        self.cancelled = 0
+        self._events = events
+        self._block = block
+
+    def record_event(self, session_id: str, text: str) -> None:
+        """忽略事件记录。"""
+
+    def discard_session(self, session_id: str) -> None:
+        """忽略缓冲清理。"""
+
+    async def dispose(self, session_id: str, *, delay_seconds: float = 0.0) -> bool:
+        """记录销毁调用；配置 ``block`` 时挂起直到被取消或放行。"""
+
+        self.calls.append((session_id, delay_seconds))
+        if self._events is not None:
+            self._events.append("dispose")
+        if self._block is not None:
+            try:
+                await self._block.wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+        return True
+
+
+def _make_turn_end_event(session_id: str = "session-1", sequence: int = 1) -> DshRuntimeEvent:
+    """构造 turn/end 事件。"""
+
+    return _make_event(
+        rpc_id=f"turn-end-{sequence}",
+        payload_type="session/event",
+        session_id=session_id,
+        sequence=sequence,
+        event={
+            "type": "turn/end",
+            "seq": sequence,
+            "data": {"reason": {"kind": "completed"}},
+        },
+    )
+
+
+def _make_disposing_adapter(
+    sink: AsyncMock,
+    disposer: _RecordingDisposer,
+    *,
+    destroy_after_turn_end: bool = True,
+    destroy_delay_seconds: float = 0.0,
+    runtime: Any | None = None,
+) -> DshTransportAdapter:
+    """构造启用 turn/end 销毁的测试 Adapter。"""
+
+    registry = DshInteractionRegistry(load_func=_load_empty, save_func=_save_memory)
+    return DshTransportAdapter(
+        core_sink=sink,
+        runtime=runtime or _RuntimeStub(),
+        interaction_registry=registry,
+        stream_disposer=disposer,
+        destroy_after_turn_end=destroy_after_turn_end,
+        destroy_delay_seconds=destroy_delay_seconds,
+    )
+
+
+async def _drain_dispose_tasks(adapter: DshTransportAdapter) -> None:
+    """等待调度中的销毁任务执行完成。"""
+
+    for _ in range(100):
+        if not adapter._dispose_task_infos:  # noqa: SLF001
+            return
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_turn_end_schedules_dispose_after_delivery() -> None:
+    """销毁必须在 turn/end 投递完成后异步调度，不能先删流后投递。"""
+
+    order: list[str] = []
+    sink = AsyncMock()
+
+    async def _send(_envelope: Any) -> None:
+        order.append("send")
+
+    sink.send.side_effect = _send
+    disposer = _RecordingDisposer(events=order)
+    adapter = _make_disposing_adapter(sink, disposer)
+
+    await adapter._handle_runtime_event(_make_turn_end_event())
+    await _drain_dispose_tasks(adapter)
+
+    assert order == ["send", "dispose"]
+    assert disposer.calls == [("session-1", 0.0)]
+
+
+@pytest.mark.asyncio
+async def test_delayed_dispose_does_not_block_other_sessions() -> None:
+    """延迟销毁不得阻塞事件监听循环，其他 session 事件照常处理。"""
+
+    block = asyncio.Event()
+    sink = AsyncMock()
+    disposer = _RecordingDisposer(block=block)
+    adapter = _make_disposing_adapter(
+        sink,
+        disposer,
+        destroy_delay_seconds=30.0,
+    )
+
+    await adapter._handle_runtime_event(_make_turn_end_event("session-1", 1))
+    await asyncio.wait_for(
+        adapter._handle_runtime_event(
+            _make_progress_event(session_id="session-2", sequence=2)
+        ),
+        timeout=0.5,
+    )
+
+    assert "session-2" in adapter._progress_session_ids
+    # 销毁任务仍挂在延迟中。
+    assert "session-1" in adapter._dispose_task_infos
+    block.set()
+    await _drain_dispose_tasks(adapter)
+    assert disposer.calls == [("session-1", 30.0)]
+
+
+@pytest.mark.asyncio
+async def test_new_event_cancels_pending_dispose() -> None:
+    """延迟窗口内同一 session 收到新入站事件应取消待执行销毁。"""
+
+    block = asyncio.Event()
+    sink = AsyncMock()
+    disposer = _RecordingDisposer(block=block)
+    adapter = _make_disposing_adapter(
+        sink,
+        disposer,
+        destroy_delay_seconds=30.0,
+    )
+
+    await adapter._handle_runtime_event(_make_turn_end_event("session-1", 1))
+    await asyncio.sleep(0)
+    assert disposer.calls == [("session-1", 30.0)]
+
+    await adapter._handle_runtime_event(
+        _make_progress_event(session_id="session-1", sequence=2)
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert disposer.cancelled == 1
+    assert adapter._dispose_task_infos == {}
+
+
+@pytest.mark.asyncio
+async def test_unload_cancels_and_waits_pending_dispose_tasks() -> None:
+    """adapter 卸载时必须取消并等待所有待执行销毁任务。"""
+
+    block = asyncio.Event()
+    sink = AsyncMock()
+    disposer = _RecordingDisposer(block=block)
+    runtime = _LifecycleRuntime()
+    adapter = _make_disposing_adapter(
+        sink,
+        disposer,
+        destroy_delay_seconds=30.0,
+        runtime=runtime,
+    )
+
+    await adapter._handle_runtime_event(_make_turn_end_event("session-1", 1))
+    await asyncio.sleep(0)
+    assert "session-1" in adapter._dispose_task_infos
+
+    await adapter.on_adapter_unloaded()
+
+    assert disposer.cancelled == 1
+    assert adapter._dispose_task_infos == {}
+
+
+@pytest.mark.asyncio
+async def test_turn_end_without_destroy_flag_does_not_schedule_dispose() -> None:
+    """destroy_after_turn_end=False 时不得调度任何销毁任务。"""
+
+    sink = AsyncMock()
+    disposer = _RecordingDisposer()
+    adapter = _make_disposing_adapter(
+        sink,
+        disposer,
+        destroy_after_turn_end=False,
+    )
+
+    await adapter._handle_runtime_event(_make_turn_end_event())
+    await _drain_dispose_tasks(adapter)
+
+    assert disposer.calls == []
+    assert adapter._dispose_task_infos == {}
+
+
+@pytest.mark.parametrize("bad_delay", [float("nan"), float("inf"), -1.0])
+def test_adapter_rejects_invalid_destroy_delay(bad_delay: float) -> None:
+    """destroy_delay_seconds 必须是有限非负数。"""
+
+    sink = AsyncMock()
+    with pytest.raises(ValueError):
+        _make_disposing_adapter(
+            sink,
+            _RecordingDisposer(),
+            destroy_delay_seconds=bad_delay,
+        )
